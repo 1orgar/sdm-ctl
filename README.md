@@ -122,7 +122,10 @@ apt install ./sdm-ctl_0.6.0_arm64.deb
 Build the native binary for your Mac/PC (`make build`) and stream pre-decoded lossless audio or raw DSD modulator output symmetrically to your `sdm-ctl` endpoint:
 
 ```bash
-# Decode FLAC / WAV / AIFF / DFF / DSF on host Mac/PC and stream raw frames symmetrically:
+# Auto-discover SDM-Link endpoint via UPnP SSDP (`--send-sdm-link auto`) and stream via Isochronous UDP:
+./dist/sdm-ctl --send-sdm-link auto --sdm-source /path/to/album/track.dff
+
+# Or specify explicit host:port:
 ./dist/sdm-ctl --send-sdm-link 192.168.1.50:49153 --sdm-source /path/to/album/track.dff
 
 # Pipe raw DSD512 directly from a custom SDM modulator via stdin:

@@ -16,7 +16,53 @@
 2. **Mode B — Pure TCP (`FlagUDPIso = 0x00`, Fallback)**:
    - И управление, и блоки данных (`PacketHeader` 12 B + payload) передаются в одном TCP-соединении со синхронным ответом `SACK` на каждый блок. Удобен при пробросе через строгие TCP-only прокси/туннели.
 
-### Автообнаружение (mDNS / DNS-SD)
+### Автообнаружение устройств в сети (UPnP / SSDP + mDNS)
+
+Для обнаружения эндпоинтов `SDM-Link` другими устройствами и программами предусмотрены два независимых механизма (особенно удобен **SSDP**, так как не требует библиотек Bonjour/Avahi, работает на любой ОС через 1 UDP-сокет и прозрачно проходит между VLAN через стандартные роутерные SSDP-релеи).
+
+#### А) Обнаружение через UPnP / SSDP (`239.255.255.250:1900`, основной кроссплатформенный способ)
+
+1. **Выделенный Search Target (`ST` / `NT`):** `urn:sdm-lab:service:SDMLink:1`
+   Достаточно отправить один стандартный UDP-запрос `M-SEARCH` на `239.255.255.250:1900`:
+   ```http
+   M-SEARCH * HTTP/1.1
+   HOST: 239.255.255.250:1900
+   MAN: "ssdp:discover"
+   MX: 1
+   ST: urn:sdm-lab:service:SDMLink:1
+
+   ```
+2. **Параметры в заголовках ответа SSDP (`200 OK` и периодических `NOTIFY ssdp:alive` каждые 30 с):**
+   Приёмник включает заголовки `X-SDM-LINK` и `X-SDM-LINK-NAME` во **все** свои SSDP-ответы (как на `urn:sdm-lab:service:SDMLink:1`, так и на `ssdp:all`, `upnp:rootdevice` и `MediaRenderer:1`):
+   ```http
+   HTTP/1.1 200 OK
+   LOCATION: http://192.168.1.50:49152/upnp/description.xml
+   ST: urn:sdm-lab:service:SDMLink:1
+   USN: uuid:b62bffe1-6644-5f42-a579-3a5bb18986d2::urn:sdm-lab:service:SDMLink:1
+   X-SDM-LINK: v1;port=49153;udp_port=49153;transport=udp-iso,tcp;mtu=1360;dsd=512;pcm=768000;formats=s16_le,s24_3le,s32_le,dsd_u32_be,dsd_u32_le
+   X-SDM-LINK-NAME: SDM Audio Transport
+   ```
+   - **Как извлечь IP эндпоинта:** берите `hostname` из URL заголовка `LOCATION` (а при его отсутствии — IP отправителя UDP-пакета). Извлечение IP из `LOCATION` гарантирует корректный адрес даже когда SSDP-ответ переслан межсетевым прокси/релеем роутера между разными VLAN!
+   - **Формат `X-SDM-LINK`:** `<version>;key=value;...`:
+     - `v1` — версия протокола `SDM-Link`
+     - `port=49153` — TCP-порт рукопожатия/управления (и TCP fallback)
+     - `udp_port=49153` — UDP-порт изохронного аудиопотока
+     - `transport=udp-iso,tcp` — поддерживаемые режимы канала данных
+     - `mtu=1360` — целевой размер UDP-датаграммы (`16 B` заголовок + `1344 B` payload)
+     - `dsd=512` — максимальный множитель Native DSD подключённого USB-ЦАП (`0`, если ЦАП только PCM)
+     - `pcm=768000` — максимальная частота PCM подключённого USB-ЦАП в Гц
+     - `formats=...` — список поддерживаемых wire-форматов
+
+3. **Расширение в UPnP `description.xml` и `ConnectionManager:GetProtocolInfo`:**
+   Если контроллер уже скачал XML-описание рендерера по `LOCATION`, внутри `<device>` присутствует вендор-тег в собственном XML-неймспейсе `urn:sdm-lab:sdmlink-1-0` (полностью валидный по UPnP DA 1.1 и прозрачный для Home Assistant / DLNA):
+   ```xml
+   <X_SDMLINK xmlns="urn:sdm-lab:sdmlink-1-0" version="1" port="49153" udpPort="49153" transport="udp-iso,tcp" mtu="1360" dsd="512" pcm="768000">v1;port=49153;udp_port=49153;transport=udp-iso,tcp;mtu=1360;dsd=512;pcm=768000;formats=s16_le,s24_3le,s32_le,dsd_u32_be,dsd_u32_le</X_SDMLINK>
+   ```
+   А SOAP-метод `ConnectionManager:GetProtocolInfo` дополнительно перечисляет в `Sink`:
+   - `sdmlink-udp:*:audio/x-sdmlink:SDM-Link=v1;MTU=1360`
+   - `sdmlink-tcp:*:audio/x-sdmlink:SDM-Link=v1`
+
+#### Б) Обнаружение через mDNS / DNS-SD (Bonjour)
 - **Сервис:** `_sdmlink._tcp.local.` на порту `49153`
 - **TXT-записи:** `proto=sdmlink-v1`, `udp=iso`, `mtu=1360`, `dsd=512`, `pcm=768000`
 
@@ -501,4 +547,51 @@ class SDMLinkUDPSender:
         if magic != b"SACK":
             raise ValueError(magic)
         return magic, seq, fill, st
+
+
+def discover_sdmlink_ssdp(timeout: float = 1.2) -> list[dict]:
+    """Автопоиск эндпоинтов SDM-Link в сети за 1 UDP-запрос SSDP (без XML и без mDNS-библиотек)."""
+    from urllib.parse import urlparse
+
+    msg = (
+        "M-SEARCH * HTTP/1.1\r\n"
+        "HOST: 239.255.255.250:1900\r\n"
+        'MAN: "ssdp:discover"\r\n'
+        "MX: 1\r\n"
+        "ST: urn:sdm-lab:service:SDMLink:1\r\n\r\n"
+    ).encode("ascii")
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    sock.settimeout(timeout)
+    found = {}
+    try:
+        sock.sendto(msg, ("239.255.255.250", 1900))
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            raw, (src_ip, _) = sock.recvfrom(4096)
+            headers = {}
+            for line in raw.decode("utf-8", "replace").splitlines()[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    headers[k.strip().upper()] = v.strip()
+            xlink = headers.get("X-SDM-LINK", "")
+            if not xlink:
+                continue
+            params = dict(p.split("=", 1) for p in xlink.split(";")[1:] if "=" in p)
+            host = urlparse(headers.get("LOCATION", "")).hostname or src_ip
+            port = int(params.get("port", 49153))
+            found[f"{host}:{port}"] = {
+                "host": host,
+                "port": port,
+                "udp_port": int(params.get("udp_port", port)),
+                "name": headers.get("X-SDM-LINK-NAME", host),
+                "dsd": int(params.get("dsd", 0)),
+                "pcm": int(params.get("pcm", 0)),
+                "udp_iso": "udp-iso" in params.get("transport", ""),
+            }
+    except TimeoutError:
+        pass
+    finally:
+        sock.close()
+    return list(found.values())
 ```

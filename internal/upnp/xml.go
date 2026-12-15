@@ -13,6 +13,7 @@ const (
 	ServiceAVTransport       = "urn:schemas-upnp-org:service:AVTransport:1"
 	ServiceRenderingControl  = "urn:schemas-upnp-org:service:RenderingControl:1"
 	ServiceConnectionManager = "urn:schemas-upnp-org:service:ConnectionManager:1"
+	ServiceSDMLink           = "urn:sdm-lab:service:SDMLink:1"
 )
 
 // SupportedSinkProtocols lists MIME types advertised to UPnP/DLNA controllers.
@@ -37,6 +38,8 @@ var SupportedSinkProtocols = strings.Join([]string{
 	"http-get:*:audio/ogg:*",
 	"http-get:*:application/octet-stream:*",
 	"http-get:*:*:*",
+	"sdmlink-udp:*:audio/x-sdmlink:SDM-Link=v1;MTU=1360",
+	"sdmlink-tcp:*:audio/x-sdmlink:SDM-Link=v1",
 }, ",")
 
 type scpdDoc struct {
@@ -97,6 +100,17 @@ func buildDeviceDescription(cfg Config, presentationURL string) []byte {
 		XMLName xml.Name `xml:"urn:schemas-dlna-org:device-1-0 X_DLNADOC"`
 		Value   string   `xml:",chardata"`
 	}
+	type sdmLinkDoc struct {
+		XMLName   xml.Name `xml:"urn:sdm-lab:sdmlink-1-0 X_SDMLINK"`
+		Version   int      `xml:"version,attr"`
+		Port      int      `xml:"port,attr"`
+		UDPPort   int      `xml:"udpPort,attr"`
+		Transport string   `xml:"transport,attr"`
+		MTU       int      `xml:"mtu,attr"`
+		DSD       int      `xml:"dsd,attr"`
+		PCM       int      `xml:"pcm,attr"`
+		Value     string   `xml:",chardata"`
+	}
 	type serviceEntry struct {
 		ServiceType string `xml:"serviceType"`
 		ServiceID   string `xml:"serviceId"`
@@ -115,6 +129,7 @@ func buildDeviceDescription(cfg Config, presentationURL string) []byte {
 		SerialNumber     string         `xml:"serialNumber,omitempty"`
 		UDN              string         `xml:"UDN"`
 		DLNADoc          dlnaDoc        `xml:"X_DLNADOC"`
+		SDMLinkDoc       *sdmLinkDoc    `xml:",omitempty"`
 		Services         []serviceEntry `xml:"serviceList>service"`
 		PresentationURL  string         `xml:"presentationURL,omitempty"`
 	}
@@ -129,6 +144,32 @@ func buildDeviceDescription(cfg Config, presentationURL string) []byte {
 		serial = serial[:12]
 	}
 
+	var sdmNode *sdmLinkDoc
+	if hdrVal := cfg.SDMLink.HeaderValue(); hdrVal != "" {
+		udpPort := cfg.SDMLink.UDPPort
+		if udpPort <= 0 {
+			udpPort = cfg.SDMLink.Port
+		}
+		mtu := cfg.SDMLink.MTU
+		if mtu <= 0 {
+			mtu = 1360
+		}
+		maxPCM := cfg.SDMLink.MaxPCM
+		if maxPCM <= 0 {
+			maxPCM = 768000
+		}
+		sdmNode = &sdmLinkDoc{
+			Version:   1,
+			Port:      cfg.SDMLink.Port,
+			UDPPort:   udpPort,
+			Transport: "udp-iso,tcp",
+			MTU:       mtu,
+			DSD:       cfg.SDMLink.MaxDSD,
+			PCM:       maxPCM,
+			Value:     hdrVal,
+		}
+	}
+
 	doc := rootDoc{
 		SpecVersion: specVer{Major: 1, Minor: 0},
 		Device: deviceEntry{
@@ -141,6 +182,7 @@ func buildDeviceDescription(cfg Config, presentationURL string) []byte {
 			SerialNumber:     serial,
 			UDN:              cfg.UDN,
 			DLNADoc:          dlnaDoc{Value: "DMR-1.50"},
+			SDMLinkDoc:       sdmNode,
 			PresentationURL:  presentationURL,
 			Services: []serviceEntry{
 				{

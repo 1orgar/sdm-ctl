@@ -71,11 +71,19 @@ func TestRendererDescriptionAndSOAPFlow(t *testing.T) {
 	renderer := NewRenderer(Config{
 		FriendlyName: "SDM Lab DMR",
 		UDN:          "uuid:11111111-2222-5333-8444-555555555555",
+		SDMLink: SDMLinkAnnouncement{
+			Enabled: true,
+			Port:    49153,
+			UDPPort: 49153,
+			MTU:     1360,
+			MaxDSD:  512,
+			MaxPCM:  768000,
+		},
 	}, backend, logger)
 	ts := httptest.NewServer(renderer.Handler())
 	defer ts.Close()
 
-	// 1. Device description XML
+	// 1. Device description XML + SDM-Link vendor node
 	resp, err := http.Get(ts.URL + "/upnp/description.xml")
 	if err != nil {
 		t.Fatal(err)
@@ -84,6 +92,20 @@ func TestRendererDescriptionAndSOAPFlow(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != 200 || !strings.Contains(string(body), "SDM Lab DMR") || !strings.Contains(string(body), ServiceAVTransport) || !strings.Contains(string(body), "DMR-1.50") {
 		t.Fatalf("unexpected description.xml: status=%d body=%s", resp.StatusCode, string(body))
+	}
+	if !strings.Contains(string(body), "X_SDMLINK") || !strings.Contains(string(body), `transport="udp-iso,tcp"`) || !strings.Contains(string(body), `port="49153"`) {
+		t.Fatalf("expected X_SDMLINK in description.xml, got: %s", string(body))
+	}
+
+	// 1c. SSDP responder matches urn:sdm-lab:service:SDMLink:1 and injects X-SDM-LINK headers
+	ssdp := newSSDPResponder(renderer.cfg, 49152, logger)
+	if matches := ssdp.matchingTargets(ServiceSDMLink); len(matches) != 1 || matches[0] != ServiceSDMLink {
+		t.Fatalf("expected SSDP match for %s, got %v", ServiceSDMLink, matches)
+	}
+	extra := ssdp.extraHeaders()
+	if !strings.Contains(extra, "X-SDM-LINK: v1;port=49153;udp_port=49153;transport=udp-iso,tcp;mtu=1360;dsd=512;pcm=768000") ||
+		!strings.Contains(extra, "X-SDM-LINK-NAME: SDM Lab DMR") {
+		t.Fatalf("unexpected SSDP extra headers: %q", extra)
 	}
 
 	// 1b. RenderingControl SCPD includes Volume allowedValueRange (0..100)

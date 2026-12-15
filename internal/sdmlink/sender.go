@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -44,6 +45,16 @@ type SendOptions struct {
 func SendFileOrStdin(ctx context.Context, opts SendOptions) error {
 	if opts.TargetAddr == "" {
 		return errors.New("SDM-Link target address is required")
+	}
+	if strings.EqualFold(opts.TargetAddr, "auto") {
+		eps, err := DiscoverSSDP(ctx, 1200*time.Millisecond)
+		if err != nil {
+			return fmt.Errorf("SSDP auto-discovery failed: %w", err)
+		}
+		if len(eps) == 0 {
+			return errors.New("no SDM-Link endpoints discovered via UPnP SSDP")
+		}
+		opts.TargetAddr = eps[0].Addr()
 	}
 	if opts.RawChannels <= 0 {
 		opts.RawChannels = 2

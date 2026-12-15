@@ -243,3 +243,23 @@ func TestSDMLinkUDPOutOfOrderAndNACKRetransmit(t *testing.T) {
 		t.Fatalf("ARQ recovered stream mismatch: got %d bytes want %d", backend.received.Len(), expected.Len())
 	}
 }
+
+func TestParseSSDPResponseWithXSDMLinkHeader(t *testing.T) {
+	raw := "HTTP/1.1 200 OK\r\n" +
+		"LOCATION: http://192.0.2.55:49152/upnp/description.xml\r\n" +
+		"ST: urn:sdm-lab:service:SDMLink:1\r\n" +
+		"USN: uuid:1234::urn:sdm-lab:service:SDMLink:1\r\n" +
+		"X-SDM-LINK: v1;port=49153;udp_port=49153;transport=udp-iso,tcp;mtu=1360;dsd=512;pcm=768000;formats=s16_le,s32_le,dsd_u32_be\r\n" +
+		"X-SDM-LINK-NAME: SDM Audio Transport\r\n\r\n"
+
+	ep, ok := parseSSDPResponse([]byte(raw), "198.51.100.1")
+	if !ok {
+		t.Fatal("expected parseSSDPResponse ok=true")
+	}
+	if ep.Host != "192.0.2.55" || ep.Port != 49153 || ep.UDPPort != 49153 || !ep.UDPIso || ep.MTU != 1360 || ep.MaxDSD != 512 || ep.MaxPCM != 768000 {
+		t.Fatalf("unexpected parsed SSDP endpoint: %+v", ep)
+	}
+	if ep.Name != "SDM Audio Transport" {
+		t.Fatalf("unexpected name: %q", ep.Name)
+	}
+}

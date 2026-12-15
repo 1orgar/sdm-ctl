@@ -129,20 +129,47 @@ func main() {
 
 	mac := airplay.PrimaryMAC()
 
-	// 1. Built-in UPnP/DLNA MediaRenderer (SSDP + SOAP AVTransport/RenderingControl/ConnectionManager).
+	// 1. Built-in SDM-Link v1 ultra-low-noise raw PCM/DSD transport server (:49153 tcp+udp).
+	// Started before UPnP DMR so SSDP headers (X-SDM-LINK) and description.xml advertise live bound ports & DAC limits.
+	sdmLinkSrv := sdmlink.NewServer(cfg.SDMLinkListenAddr, svc, logger)
+	sdmLinkPort := 0
+	sdmLinkUDPPort := 0
+	if err := sdmLinkSrv.Start(ctx); err != nil {
+		logger.Error("failed to start built-in SDM-Link server", "err", err)
+	} else {
+		sdmLinkPort = sdmLinkSrv.Port()
+		sdmLinkUDPPort = sdmLinkSrv.UDPPort()
+	}
+	svc.SetSDMLinkHooks(sdmLinkSrv.StatusString, sdmLinkSrv.SessionInfo, sdmLinkSrv.DisconnectActiveSession)
+
+	_, maxPCM, supportsDSD := svc.SlimProtoCapabilities()
+	maxDSD := 0
+	if supportsDSD {
+		maxDSD = 512
+	}
+
+	// 2. Built-in UPnP/DLNA MediaRenderer (SSDP + SOAP AVTransport/RenderingControl/ConnectionManager + SDM-Link announcement).
 	dmr := upnp.NewRenderer(upnp.Config{
 		FriendlyName: svc.FriendlyName(),
 		ListenAddr:   cfg.UPnPListenAddr,
 		WebUIAddr:    cfg.ListenAddr,
 		Manufacturer: "AMR / SDM Lab",
 		ModelName:    "sdm-ctl UPnP DMR",
+		SDMLink: upnp.SDMLinkAnnouncement{
+			Enabled: sdmLinkPort > 0,
+			Port:    sdmLinkPort,
+			UDPPort: sdmLinkUDPPort,
+			MTU:     1360,
+			MaxDSD:  maxDSD,
+			MaxPCM:  maxPCM,
+		},
 	}, svc, logger)
 	svc.SetUPnPStatusProvider(dmr.StatusString)
 	if err := dmr.Start(ctx); err != nil {
 		logger.Error("failed to start built-in UPnP DMR", "err", err)
 	}
 
-	// 2. Built-in AirPlay 1 (RAOP) RTSP/RTP server (ALAC/PCM -> Direct ALSA).
+	// 3. Built-in AirPlay 1 (RAOP) RTSP/RTP server (ALAC/PCM -> Direct ALSA).
 	airplaySrv := airplay.NewServer(cfg.AirPlayListenAddr, mac, svc, logger)
 	airplayStarted := false
 	if err := airplaySrv.Start(ctx); err != nil {
@@ -150,16 +177,6 @@ func main() {
 	} else {
 		airplayStarted = true
 	}
-
-	// 3. Built-in SDM-Link v1 ultra-low-noise raw PCM/DSD transport server (:49153).
-	sdmLinkSrv := sdmlink.NewServer(cfg.SDMLinkListenAddr, svc, logger)
-	sdmLinkPort := 0
-	if err := sdmLinkSrv.Start(ctx); err != nil {
-		logger.Error("failed to start built-in SDM-Link server", "err", err)
-	} else {
-		sdmLinkPort = sdmLinkSrv.Port()
-	}
-	svc.SetSDMLinkHooks(sdmLinkSrv.StatusString, sdmLinkSrv.SessionInfo, sdmLinkSrv.DisconnectActiveSession)
 
 	// 4. Built-in Music Assistant / Lyrion (LMS) SlimProto client.
 	if !cfg.DisableSlimProto {

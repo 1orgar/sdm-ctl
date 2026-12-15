@@ -32,21 +32,57 @@ var ssdpTargets = []string{
 }
 
 type ssdpResponder struct {
-	udn      string
-	httpPort int
-	serverUA string
-	bootID   int64
-	logger   *slog.Logger
+	udn          string
+	friendlyName string
+	httpPort     int
+	sdmLinkHdr   string
+	serverUA     string
+	bootID       int64
+	logger       *slog.Logger
 }
 
-func newSSDPResponder(udn string, httpPort int, logger *slog.Logger) *ssdpResponder {
+func newSSDPResponder(cfg Config, httpPort int, logger *slog.Logger) *ssdpResponder {
 	return &ssdpResponder{
-		udn:      udn,
-		httpPort: httpPort,
-		serverUA: fmt.Sprintf("%s/%s UPnP/1.1 sdm-ctl/1.0", runtime.GOOS, runtime.GOARCH),
-		bootID:   time.Now().Unix(),
-		logger:   logger,
+		udn:          cfg.UDN,
+		friendlyName: sanitizeSSDPHeader(cfg.FriendlyName),
+		httpPort:     httpPort,
+		sdmLinkHdr:   cfg.SDMLink.HeaderValue(),
+		serverUA:     fmt.Sprintf("%s/%s UPnP/1.1 sdm-ctl/1.0", runtime.GOOS, runtime.GOARCH),
+		bootID:       time.Now().Unix(),
+		logger:       logger,
 	}
+}
+
+func sanitizeSSDPHeader(v string) string {
+	v = strings.ReplaceAll(v, "\r", " ")
+	v = strings.ReplaceAll(v, "\n", " ")
+	return strings.TrimSpace(v)
+}
+
+func (s *ssdpResponder) extraHeaders() string {
+	if s.sdmLinkHdr == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("X-SDM-LINK: ")
+	b.WriteString(s.sdmLinkHdr)
+	b.WriteString("\r\n")
+	if s.friendlyName != "" {
+		b.WriteString("X-SDM-LINK-NAME: ")
+		b.WriteString(s.friendlyName)
+		b.WriteString("\r\n")
+	}
+	return b.String()
+}
+
+func (s *ssdpResponder) activeTargets() []string {
+	if s.sdmLinkHdr == "" {
+		return ssdpTargets
+	}
+	out := make([]string, 0, len(ssdpTargets)+1)
+	out = append(out, ssdpTargets...)
+	out = append(out, ServiceSDMLink)
+	return out
 }
 
 // Run starts the SSDP multicast listener and periodic alive announcer until ctx is cancelled.
@@ -214,6 +250,7 @@ func (s *ssdpResponder) handlePacket(ctx context.Context, pkt []byte, src *net.U
 
 	// Strict HTTP/1.1 GMT date format (required by UPnP DA 1.1).
 	dateHdr := time.Now().UTC().Format(http.TimeFormat)
+	extraHdrs := s.extraHeaders()
 	for i, target := range targets {
 		if i > 0 {
 			// Gentle 12ms spacing prevents UDP burst drops in cross-VLAN SSDP relays.
@@ -233,25 +270,27 @@ func (s *ssdpResponder) handlePacket(ctx context.Context, pkt []byte, src *net.U
 				"SERVER: %s\r\n"+
 				"ST: %s\r\n"+
 				"USN: %s\r\n"+
+				"%s"+
 				"BOOTID.UPNP.ORG: %d\r\n"+
 				"CONFIGID.UPNP.ORG: 1\r\n\r\n",
-			ssdpMaxAge, dateHdr, location, s.serverUA, target, usn, s.bootID,
+			ssdpMaxAge, dateHdr, location, s.serverUA, target, usn, extraHdrs, s.bootID,
 		)
 		_, _ = respConn.Write([]byte(msg))
 	}
 }
 
 func (s *ssdpResponder) matchingTargets(st string) []string {
+	active := s.activeTargets()
 	if strings.EqualFold(st, "ssdp:all") {
-		all := make([]string, 0, len(ssdpTargets)+1)
+		all := make([]string, 0, len(active)+1)
 		all = append(all, s.udn)
-		all = append(all, ssdpTargets...)
+		all = append(all, active...)
 		return all
 	}
 	if strings.EqualFold(st, s.udn) {
 		return []string{s.udn}
 	}
-	for _, t := range ssdpTargets {
+	for _, t := range active {
 		if strings.EqualFold(st, t) {
 			return []string{t}
 		}
@@ -268,8 +307,9 @@ func (s *ssdpResponder) sendNotifyAll(maddr *net.UDPAddr, nts string) {
 	if len(ips) == 0 {
 		return
 	}
-	allTargets := append([]string{s.udn}, ssdpTargets...)
+	allTargets := append([]string{s.udn}, s.activeTargets()...)
 	dateHdr := time.Now().UTC().Format(http.TimeFormat)
+	extraHdrs := s.extraHeaders()
 
 	for _, ip := range ips {
 		laddr := &net.UDPAddr{IP: net.ParseIP(ip), Port: 0}
@@ -296,9 +336,10 @@ func (s *ssdpResponder) sendNotifyAll(maddr *net.UDPAddr, nts string) {
 						"NTS: ssdp:alive\r\n"+
 						"SERVER: %s\r\n"+
 						"USN: %s\r\n"+
+						"%s"+
 						"BOOTID.UPNP.ORG: %d\r\n"+
 						"CONFIGID.UPNP.ORG: 1\r\n\r\n",
-					ssdpMulticastAddr, ssdpMaxAge, dateHdr, location, nt, s.serverUA, usn, s.bootID,
+					ssdpMulticastAddr, ssdpMaxAge, dateHdr, location, nt, s.serverUA, usn, extraHdrs, s.bootID,
 				)
 			} else {
 				msg = fmt.Sprintf(

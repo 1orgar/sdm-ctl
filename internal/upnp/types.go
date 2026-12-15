@@ -43,6 +43,40 @@ type Backend interface {
 	SetMute(muted bool) error
 }
 
+// SDMLinkAnnouncement describes the built-in SDM-Link v1 binary streaming endpoint
+// advertised inside UPnP SSDP headers (X-SDM-LINK) and description.xml (<sdm:X_SDMLINK>).
+type SDMLinkAnnouncement struct {
+	Enabled   bool
+	Port      int // TCP control / fallback port (default 49153)
+	UDPPort   int // Isochronous UDP audio port (default 49153)
+	MTU       int // default 1360 (16B header + 1344B payload)
+	MaxDSD    int // e.g. 512 (0 if DAC is PCM-only)
+	MaxPCM    int // e.g. 768000
+}
+
+// HeaderValue formats the canonical semicolon-delimited X-SDM-LINK parameter string.
+func (a SDMLinkAnnouncement) HeaderValue() string {
+	if !a.Enabled || a.Port <= 0 {
+		return ""
+	}
+	udpPort := a.UDPPort
+	if udpPort <= 0 {
+		udpPort = a.Port
+	}
+	mtu := a.MTU
+	if mtu <= 0 {
+		mtu = 1360
+	}
+	maxPCM := a.MaxPCM
+	if maxPCM <= 0 {
+		maxPCM = 768000
+	}
+	return fmt.Sprintf(
+		"v1;port=%d;udp_port=%d;transport=udp-iso,tcp;mtu=%d;dsd=%d;pcm=%d;formats=s16_le,s24_3le,s32_le,dsd_u32_be,dsd_u32_le",
+		a.Port, udpPort, mtu, a.MaxDSD, maxPCM,
+	)
+}
+
 // Config configures the built-in UPnP/DLNA MediaRenderer.
 type Config struct {
 	FriendlyName string
@@ -51,6 +85,7 @@ type Config struct {
 	UDN          string // optional; deterministic UUID generated if empty
 	ModelName    string
 	Manufacturer string
+	SDMLink      SDMLinkAnnouncement
 }
 
 // DeterministicUDN derives a stable UPnP device UUID from host/MAC identity.

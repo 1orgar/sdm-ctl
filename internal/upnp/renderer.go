@@ -128,7 +128,7 @@ func (r *Renderer) Start(ctx context.Context) error {
 		"friendly_name", r.cfg.FriendlyName,
 	)
 
-	ssdp := newSSDPResponder(r.cfg.UDN, port, r.logger)
+	ssdp := newSSDPResponder(r.cfg, port, r.logger)
 	go ssdp.Run(ctx)
 
 	go func() {
