@@ -30,6 +30,7 @@ type Config struct {
 	SDMFormat   string // raw stdin format: "s32_le", "s16_le", "dsd_u32_be", "dsd_u32_le"
 	SDMRate     int    // raw stdin ALSA frame rate (e.g. 705600 for DSD512)
 	SDMCRC      bool   // enable per-packet CRC32 verification
+	SDMUDP      bool   // use Isochronous MTU-locked UDP audio transport (default true)
 }
 
 // DefaultConfig returns production defaults targeting ARM64 Linux (DietPi / Debian).
@@ -47,6 +48,7 @@ func DefaultConfig() Config {
 		DefaultDSDMode:    envOrDefault("SDM_CTL_DSD_MODE", "native"),
 		DryRun:            os.Getenv("SDM_CTL_DRY_RUN") == "1" || os.Getenv("SDM_CTL_DRY_RUN") == "true",
 		SDMCRC:            true,
+		SDMUDP:            true,
 	}
 }
 
@@ -76,6 +78,7 @@ func ParseFlags(args []string) (Config, error) {
 	fs.StringVar(&cfg.SDMFormat, "sdm-format", "s32_le", "Raw stdin format in --send-sdm-link mode (s16_le|s24_3le|s32_le|dsd_u32_be|dsd_u32_le)")
 	fs.IntVar(&cfg.SDMRate, "sdm-rate", 0, "Raw stdin ALSA frame rate in --send-sdm-link mode (e.g. 705600 for DSD512)")
 	fs.BoolVar(&cfg.SDMCRC, "sdm-crc", cfg.SDMCRC, "Enable CRC32 integrity check on SDM-Link packets")
+	fs.BoolVar(&cfg.SDMUDP, "sdm-udp", cfg.SDMUDP, "Use Isochronous MTU-locked UDP audio plane (--sdm-udp=false for TCP fallback)")
 
 	if err := fs.Parse(args); err != nil {
 		return cfg, err

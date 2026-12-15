@@ -593,8 +593,8 @@
       : "Ожидание AirPlay сессии (ALAC / PCM)";
 
     els.sdmlinkSub.textContent = sdmInfo.active
-      ? `${sdmInfo.stream_name || sdmInfo.client} · ${sdmInfo.format} · CRC err: ${sdmInfo.crc_errors || 0}`
-      : "NAA / Diretta-style · Raw PCM/DSD512";
+      ? `[${(sdmInfo.transport || "tcp").toUpperCase()}] ${sdmInfo.stream_name || sdmInfo.client} · retx:${sdmInfo.retransmits || 0} crc:${sdmInfo.crc_errors || 0}`
+      : "Isochronous UDP (1360B MTU) · Raw PCM/DSD512";
 
     els.nodeUpnp.className = "pipe-node" + (src === "upnp" ? " active-upnp" : "");
     els.nodeSlim.className = "pipe-node" + (src === "slimproto" ? " active-slimproto" : "");

@@ -12,54 +12,103 @@ import (
 const (
 	MagicSession = "SDML"
 	MagicAck     = "SACK"
+	MagicUDP     = "SU"
 	ProtoVersion = 1
 
 	DefaultListenAddr = ":49153"
 	DefaultPort       = 49153
 
-	// Session flags
-	FlagDSD   uint8 = 1 << 0
-	FlagDoP   uint8 = 1 << 1
-	FlagCRC32 uint8 = 1 << 2
+	// Session flags (SessionHeader.Flags, offset 5)
+	FlagDSD    uint8 = 1 << 0 // 0x01: stream carries 1-bit Native DSD
+	FlagDoP    uint8 = 1 << 1 // 0x02: stream carries DoP inside S32_LE
+	FlagCRC32  uint8 = 1 << 2 // 0x04: packets carry IEEE CRC32 checksum
+	FlagUDPIso uint8 = 1 << 3 // 0x08: use Isochronous MTU-locked UDP data plane + 50ms SACK / NACK ARQ
 
-	// Wire audio formats
+	// Wire audio formats (SessionHeader.Format, offset 6..7)
 	WireFmtS16LE    uint16 = 0
 	WireFmtS24_3LE  uint16 = 1
 	WireFmtS32LE    uint16 = 2
 	WireFmtDSDU32BE uint16 = 3
 	WireFmtDSDU32LE uint16 = 4
 
-	// ACK status flags
-	AckOK       uint16 = 1 << 0
-	AckXRUN     uint16 = 1 << 1
-	AckRejected uint16 = 1 << 2
+	// ACK status flags (AckPacket.StatusFlags, offset 10..11)
+	AckOK       uint16 = 1 << 0 // 0x0001: session/stream healthy
+	AckXRUN     uint16 = 1 << 1 // 0x0002: ALSA buffer underrun occurred
+	AckRejected uint16 = 1 << 2 // 0x0004: session rejected by endpoint
+	AckUDPIso   uint16 = 1 << 3 // 0x0008: confirms Isochronous UDP mode (handshake AckSeq packs SessionID<<16 | UDPPort)
+	AckNACK     uint16 = 1 << 4 // 0x0010: selective ARQ retransmit request (AckSeq=firstMissingSeq, BufferFillPermille=count)
 
-	maxPacketBytes = 1024 * 1024 // 1 MiB safety limit per frame packet
+	// UDP datagram flags (UDPPacketHeader.Flags, offset 10..11)
+	UDPFlagRetransmit uint16 = 1 << 0 // 0x0001: retransmitted datagram in response to AckNACK
+	UDPFlagEOS        uint16 = 1 << 1 // 0x0002: graceful end-of-stream marker
+
+	// MTU-locked Isochronous UDP sizing:
+	// 16B header + 1344B payload = 1360B total UDP payload -> zero IP fragmentation across IPv4 (1472),
+	// IPv6 (1452), VLAN, PPPoE (1464), and WireGuard (1420).
+	// 1344 = 14 * 96, dividing evenly by 4, 6, 8, 12, 16, 24, 32, and 48 byte audio frames!
+	UDPHeaderBytes    = 16
+	DefaultUDPPayload = 1344
+	MaxUDPPayload     = 1440
+	MaxUDPDatagram    = UDPHeaderBytes + MaxUDPPayload // 1456 bytes
+
+	maxPacketBytes = 1024 * 1024 // 1 MiB safety limit per TCP frame packet
 )
 
-// SessionHeader initializes an SDM-Link v1 raw PCM/DSD transport session.
+// SessionHeader initializes an SDM-Link v1 raw PCM/DSD transport session over TCP :49153.
 type SessionHeader struct {
 	Version      uint8
 	Flags        uint8
 	Format       uint16
 	Channels     uint16
 	SampleRate   uint32 // ALSA frame rate (e.g. 44100, 384000, or 705600 for DSD512)
-	PeriodFrames uint32 // preferred symmetric pacing chunk in ALSA frames
+	PeriodFrames uint32 // preferred pacing chunk in ALSA frames
 	StreamName   string
 }
 
-// PacketHeader precedes each raw audio payload chunk (PayloadLen == 0 marks graceful EOS).
+// PacketHeader precedes each raw audio payload chunk in TCP mode (PayloadLen == 0 marks graceful EOS).
 type PacketHeader struct {
 	Seq        uint32
 	PayloadLen uint32
 	CRC32      uint32
 }
 
-// AckPacket is sent by the NanoPi endpoint back to the host sender for symmetric pacing & XRUN feedback.
+// UDPPacketHeader is the 16-byte header of an Isochronous MTU-locked UDP audio datagram.
+type UDPPacketHeader struct {
+	SessionID  uint16
+	Seq        uint32
+	PayloadLen uint16
+	Flags      uint16
+	CRC32      uint32
+}
+
+// AckPacket is sent over the TCP control socket by the endpoint for handshake,
+// periodic 50ms buffer-fill beacons (SACK), or instant selective retransmit requests (NACK).
 type AckPacket struct {
 	AckSeq             uint32
-	BufferFillPermille uint16 // 0..1000 (650 = 65.0% ALSA buffer fill)
+	BufferFillPermille uint16 // 0..1000 (or missing packet count when StatusFlags & AckNACK != 0)
 	StatusFlags        uint16
+}
+
+// EncodeHandshakeUDP packs a 16-bit SessionID and 16-bit ServerUDPPort into AckPacket.AckSeq.
+func EncodeHandshakeUDP(sessionID, udpPort uint16) uint32 {
+	return (uint32(sessionID) << 16) | uint32(udpPort)
+}
+
+// DecodeHandshakeUDP unpacks SessionID and ServerUDPPort from the handshake AckPacket.AckSeq.
+func DecodeHandshakeUDP(ackSeq uint32) (sessionID, udpPort uint16) {
+	return uint16(ackSeq >> 16), uint16(ackSeq & 0xFFFF)
+}
+
+// OptimalUDPPayloadBytes computes the largest multiple of frameBytes <= DefaultUDPPayload (1344 B).
+func OptimalUDPPayloadBytes(frameBytes int) int {
+	if frameBytes <= 0 {
+		return DefaultUDPPayload
+	}
+	n := (DefaultUDPPayload / frameBytes) * frameBytes
+	if n <= 0 {
+		return frameBytes
+	}
+	return n
 }
 
 // WireFormatToALSA converts an SDM-Link wire format ID to a Linux ALSA SNDRV_PCM_FORMAT_* constant.
@@ -188,7 +237,54 @@ func ReadSessionHeader(r io.Reader) (SessionHeader, error) {
 	return h, nil
 }
 
-// WritePacket writes a 12-byte PacketHeader followed by payload bytes.
+// EncodeUDPPacket formats a single MTU-locked UDP audio datagram into dst (len >= 16 + len(payload)),
+// returning the encoded slice.
+func EncodeUDPPacket(dst []byte, hdr UDPPacketHeader, payload []byte, withCRC bool) []byte {
+	total := UDPHeaderBytes + len(payload)
+	if cap(dst) < total {
+		dst = make([]byte, total)
+	} else {
+		dst = dst[:total]
+	}
+	dst[0] = MagicUDP[0]
+	dst[1] = MagicUDP[1]
+	binary.BigEndian.PutUint16(dst[2:4], hdr.SessionID)
+	binary.BigEndian.PutUint32(dst[4:8], hdr.Seq)
+	binary.BigEndian.PutUint16(dst[8:10], uint16(len(payload)))
+	binary.BigEndian.PutUint16(dst[10:12], hdr.Flags)
+	var crc uint32
+	if withCRC && len(payload) > 0 {
+		crc = crc32.ChecksumIEEE(payload)
+	}
+	binary.BigEndian.PutUint32(dst[12:16], crc)
+	if len(payload) > 0 {
+		copy(dst[UDPHeaderBytes:], payload)
+	}
+	return dst
+}
+
+// ParseUDPPacket validates and decodes an incoming UDP audio datagram, returning header and payload subslice.
+func ParseUDPPacket(pkt []byte) (UDPPacketHeader, []byte, error) {
+	if len(pkt) < UDPHeaderBytes {
+		return UDPPacketHeader{}, nil, fmt.Errorf("short UDP packet: %d", len(pkt))
+	}
+	if pkt[0] != MagicUDP[0] || pkt[1] != MagicUDP[1] {
+		return UDPPacketHeader{}, nil, fmt.Errorf("invalid UDP magic %q", string(pkt[0:2]))
+	}
+	hdr := UDPPacketHeader{
+		SessionID:  binary.BigEndian.Uint16(pkt[2:4]),
+		Seq:        binary.BigEndian.Uint32(pkt[4:8]),
+		PayloadLen: binary.BigEndian.Uint16(pkt[8:10]),
+		Flags:      binary.BigEndian.Uint16(pkt[10:12]),
+		CRC32:      binary.BigEndian.Uint32(pkt[12:16]),
+	}
+	if int(hdr.PayloadLen) > MaxUDPPayload || UDPHeaderBytes+int(hdr.PayloadLen) > len(pkt) {
+		return UDPPacketHeader{}, nil, fmt.Errorf("invalid UDP payload length %d (datagram=%d)", hdr.PayloadLen, len(pkt))
+	}
+	return hdr, pkt[UDPHeaderBytes : UDPHeaderBytes+int(hdr.PayloadLen)], nil
+}
+
+// WritePacket writes a 12-byte TCP PacketHeader followed by payload bytes.
 func WritePacket(w io.Writer, seq uint32, payload []byte, withCRC bool) error {
 	var hdr [12]byte
 	binary.BigEndian.PutUint32(hdr[0:4], seq)
@@ -207,7 +303,7 @@ func WritePacket(w io.Writer, seq uint32, payload []byte, withCRC bool) error {
 	return nil
 }
 
-// ReadPacketHeader reads a 12-byte SDM-Link data packet header.
+// ReadPacketHeader reads a 12-byte SDM-Link TCP data packet header.
 func ReadPacketHeader(r io.Reader) (PacketHeader, error) {
 	var hdr [12]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
@@ -224,7 +320,7 @@ func ReadPacketHeader(r io.Reader) (PacketHeader, error) {
 	return ph, nil
 }
 
-// WriteAck writes a 12-byte symmetric pacing ACK back to the sender.
+// WriteAck writes a 12-byte SACK/NACK control frame to the sender.
 func WriteAck(w io.Writer, ack AckPacket) error {
 	var raw [12]byte
 	copy(raw[0:4], MagicAck)
@@ -235,7 +331,7 @@ func WriteAck(w io.Writer, ack AckPacket) error {
 	return err
 }
 
-// ReadAck reads a 12-byte symmetric pacing ACK from the endpoint.
+// ReadAck reads a 12-byte SACK/NACK control frame from the endpoint.
 func ReadAck(r io.Reader) (AckPacket, error) {
 	var raw [12]byte
 	if _, err := io.ReadFull(r, raw[:]); err != nil {

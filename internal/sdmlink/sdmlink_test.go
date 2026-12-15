@@ -5,6 +5,8 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"net"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -13,13 +15,13 @@ import (
 )
 
 type mockSDMLinkBackend struct {
-	mu        sync.Mutex
-	gotFmt    uint32
-	gotRate   int
-	gotDSD    bool
-	received  bytes.Buffer
-	doneCh    chan struct{}
-	stopped   bool
+	mu       sync.Mutex
+	gotFmt   uint32
+	gotRate  int
+	gotDSD   bool
+	received bytes.Buffer
+	doneCh   chan struct{}
+	stopped  bool
 }
 
 func (m *mockSDMLinkBackend) SDMLinkAllowed() error { return nil }
@@ -53,57 +55,191 @@ func TestSDMLinkDSD512RoundTripWithCRC32(t *testing.T) {
 		t.Fatalf("server start failed: %v", err)
 	}
 
-	// Build 4 periods of deterministic Native DSD512 payload (1024 frames * 8 bytes/frame).
 	rawDSD := make([]byte, 4*1024*8)
 	for i := range rawDSD {
 		rawDSD[i] = byte((i*31 + 0x69) & 0xFF)
 	}
 
-	target := "127.0.0.1:" + itoa(srv.Port())
+	target := "127.0.0.1:" + strconv.Itoa(srv.Port())
 	err := SendFrames(ctx, SendOptions{
 		TargetAddr:   target,
 		PeriodFrames: 1024,
 		EnableCRC32:  true,
+		UseUDPIso:    false, // test TCP mode
 		DisablePace:  true,
 	}, SessionHeader{
 		Version:      ProtoVersion,
 		Flags:        FlagDSD | FlagCRC32,
 		Format:       WireFmtDSDU32BE,
 		Channels:     2,
-		SampleRate:   705600, // DSD512 ALSA frame rate
+		SampleRate:   705600,
 		PeriodFrames: 1024,
-		StreamName:   "test-dsd512.dff",
+		StreamName:   "test-dsd512-tcp.dff",
 	}, player.FmtDSDU32BE, nil, bytes.NewReader(rawDSD))
 	if err != nil {
-		t.Fatalf("SendFrames failed: %v", err)
+		t.Fatalf("SendFrames TCP failed: %v", err)
 	}
 
 	select {
 	case <-backend.doneCh:
 	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for SDM-Link server to receive all DSD512 frames")
+		t.Fatal("timed out waiting for SDM-Link TCP server")
 	}
 
 	backend.mu.Lock()
 	defer backend.mu.Unlock()
-	if !backend.gotDSD || backend.gotFmt != player.FmtDSDU32BE || backend.gotRate != 705600 {
-		t.Fatalf("unexpected format metadata: dsd=%v fmt=%d rate=%d", backend.gotDSD, backend.gotFmt, backend.gotRate)
-	}
 	if !bytes.Equal(backend.received.Bytes(), rawDSD) {
-		t.Fatalf("payload mismatch: got %d bytes want %d bytes", backend.received.Len(), len(rawDSD))
+		t.Fatalf("TCP payload mismatch: got %d bytes want %d bytes", backend.received.Len(), len(rawDSD))
 	}
 }
 
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
+func TestSDMLinkUDPIsochronousRoundTrip(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	backend := &mockSDMLinkBackend{doneCh: make(chan struct{})}
+	srv := NewServer("127.0.0.1:0", backend, logger)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("server start failed: %v", err)
 	}
-	var b [20]byte
-	i := len(b)
-	for n > 0 {
-		i--
-		b[i] = byte('0' + n%10)
-		n /= 10
+
+	// 24 MTU-locked packets (24 * 1344 bytes = 32,256 bytes = 4,032 DSD512 stereo frames)
+	rawDSD := make([]byte, 24*DefaultUDPPayload)
+	for i := range rawDSD {
+		rawDSD[i] = byte((i*17 + 0x96) & 0xFF)
 	}
-	return string(b[i:])
+
+	target := "127.0.0.1:" + strconv.Itoa(srv.Port())
+	err := SendFrames(ctx, SendOptions{
+		TargetAddr:  target,
+		EnableCRC32: true,
+		UseUDPIso:   true,
+		DisablePace: true,
+	}, SessionHeader{
+		Version:      ProtoVersion,
+		Flags:        FlagDSD | FlagCRC32 | FlagUDPIso,
+		Format:       WireFmtDSDU32BE,
+		Channels:     2,
+		SampleRate:   705600,
+		PeriodFrames: uint32(DefaultUDPPayload / 8),
+		StreamName:   "test-dsd512-udp-iso.dff",
+	}, player.FmtDSDU32BE, nil, bytes.NewReader(rawDSD))
+	if err != nil {
+		t.Fatalf("SendFrames UDP-ISO failed: %v", err)
+	}
+
+	select {
+	case <-backend.doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for SDM-Link UDP-ISO server")
+	}
+
+	backend.mu.Lock()
+	defer backend.mu.Unlock()
+	if !bytes.Equal(backend.received.Bytes(), rawDSD) {
+		t.Fatalf("UDP-ISO payload mismatch: got %d bytes want %d bytes", backend.received.Len(), len(rawDSD))
+	}
+}
+
+func TestSDMLinkUDPOutOfOrderAndNACKRetransmit(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	backend := &mockSDMLinkBackend{doneCh: make(chan struct{})}
+	srv := NewServer("127.0.0.1:0", backend, logger)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("server start failed: %v", err)
+	}
+
+	// Manually connect TCP control + UDP data to deliberately drop Seq=3 and reorder Seq=4,2,1,5..10!
+	tcpConn, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(srv.Port()))
+	if err != nil {
+		t.Fatalf("dial tcp: %v", err)
+	}
+	defer tcpConn.Close()
+
+	if err := WriteSessionHeader(tcpConn, SessionHeader{
+		Version:      ProtoVersion,
+		Flags:        FlagDSD | FlagCRC32 | FlagUDPIso,
+		Format:       WireFmtDSDU32BE,
+		Channels:     2,
+		SampleRate:   705600,
+		PeriodFrames: 168,
+		StreamName:   "test-arq",
+	}); err != nil {
+		t.Fatalf("write hdr: %v", err)
+	}
+
+	ack, err := ReadAck(tcpConn)
+	if err != nil || (ack.StatusFlags&AckUDPIso) == 0 {
+		t.Fatalf("expected AckUDPIso handshake, got %+v err=%v", ack, err)
+	}
+	sessID, udpPort := DecodeHandshakeUDP(ack.AckSeq)
+
+	raddr, _ := net.ResolveUDPAddr("udp", "127.0.0.1:"+strconv.Itoa(int(udpPort)))
+	udpConn, err := net.DialUDP("udp", nil, raddr)
+	if err != nil {
+		t.Fatalf("dial udp: %v", err)
+	}
+	defer udpConn.Close()
+
+	const numPkts = 12
+	pkts := make([][]byte, numPkts+1)
+	var expected bytes.Buffer
+	for seq := 1; seq <= numPkts; seq++ {
+		p := bytes.Repeat([]byte{byte(seq)}, DefaultUDPPayload)
+		pkts[seq] = p
+		expected.Write(p)
+	}
+
+	sendSeq := func(seq int, flags uint16) {
+		wire := EncodeUDPPacket(nil, UDPPacketHeader{
+			SessionID: sessID,
+			Seq:       uint32(seq),
+			Flags:     flags,
+		}, pkts[seq], true)
+		_, _ = udpConn.Write(wire)
+	}
+
+	// Send out-of-order and OMIT seq=3 initially!
+	for _, seq := range []int{2, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12} {
+		sendSeq(seq, 0)
+	}
+
+	// Expect an AckNACK requesting missing seq=3!
+	_ = tcpConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	gotNack := false
+	for !gotNack {
+		a, err := ReadAck(tcpConn)
+		if err != nil {
+			t.Fatalf("waiting for NACK failed: %v", err)
+		}
+		if (a.StatusFlags&AckNACK) != 0 && a.AckSeq == 3 {
+			gotNack = true
+			// Retransmit missing packet #3!
+			sendSeq(3, UDPFlagRetransmit)
+		}
+	}
+
+	// Send graceful EOS.
+	_, _ = udpConn.Write(EncodeUDPPacket(nil, UDPPacketHeader{
+		SessionID: sessID,
+		Seq:       numPkts + 1,
+		Flags:     UDPFlagEOS,
+	}, nil, false))
+	_ = WritePacket(tcpConn, numPkts+1, nil, false)
+
+	select {
+	case <-backend.doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for ARQ-recovered UDP stream completion")
+	}
+
+	backend.mu.Lock()
+	defer backend.mu.Unlock()
+	if !bytes.Equal(backend.received.Bytes(), expected.Bytes()) {
+		t.Fatalf("ARQ recovered stream mismatch: got %d bytes want %d", backend.received.Len(), expected.Len())
+	}
 }

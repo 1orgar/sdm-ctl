@@ -84,7 +84,7 @@ func (p *Publisher) Start(advertiseAirPlay bool) error {
 			p.sdmLinkPort,
 			p.hostName,
 			ips,
-			[]string{"proto=sdmlink-v1", "dsd=512", "pcm=768000"},
+			[]string{"proto=sdmlink-v1", "udp=iso", "mtu=1360", "dsd=512", "pcm=768000"},
 			ifaces,
 		)
 		if err != nil {

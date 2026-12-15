@@ -56,6 +56,7 @@ func main() {
 		logger.Info("starting SDM-Link sender",
 			"target", cfg.SendSDMLink,
 			"source", cfg.SDMSource,
+			"udp_iso", cfg.SDMUDP,
 			"crc32", cfg.SDMCRC,
 		)
 		if err := sdmlink.SendFileOrStdin(ctx, sdmlink.SendOptions{
@@ -64,6 +65,7 @@ func main() {
 			RawFormat:   cfg.SDMFormat,
 			RawRate:     cfg.SDMRate,
 			EnableCRC32: cfg.SDMCRC,
+			UseUDPIso:   cfg.SDMUDP,
 		}); err != nil && !errors.Is(err, context.Canceled) {
 			logger.Error("SDM-Link send failed", "err", err)
 			os.Exit(1)

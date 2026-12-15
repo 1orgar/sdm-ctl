@@ -21,7 +21,7 @@
   1. **UPnP / DLNA MediaRenderer (`DMR-1.50`)** — SSDP (`IP_MULTICAST_TTL=4`, VLAN-relay friendly), SOAP `AVTransport` / `RenderingControl` / `ConnectionManager`, GENA events; verified with Home Assistant `dlna_dmr`, Audirvana, BubbleUPnP, mconnect.
   2. **Music Assistant / Lyrion (LMS) Native SlimProto Client** — full pure-Go Squeezelite (`HELO` with `MaxSampleRate` & `CanDSD=1`, `strm`, `RESP`, `STAT`, `audg`), automatic UDP `:3483` discovery + persistent manual server IP override in Web UI for routed VLANs.
   3. **AirPlay 1 (RAOP)** — pure-Go RTSP/1.0 + 3-socket UDP RTP (reorder jitter buffer, retransmit, NTP timing), RSA-2048 challenge/key decryption, AES-128-CBC, pure-Go ALAC & L16 decoding, DMAP (`Artist — Title`) metadata.
-  4. **`SDM-Link v1` (NAA / Diretta-Style Raw Transport)** — lightweight binary TCP protocol (`:49153`) for streaming pre-decoded raw PCM (`S16_LE`/`S24_3LE`/`S32_LE`) or raw Native DSD (`DSD_U32_BE`/`LE` up to DSD512+) with optional CRC32 and `SACK` buffer-fill backpressure for symmetric pacing. Includes built-in CLI sender (`--send-sdm-link`).
+  4. **`SDM-Link v1` (Isochronous UDP + TCP Raw Transport)** — lightweight binary protocol (`:49153/tcp+udp`) for streaming pre-decoded raw PCM (`S16_LE`/`S24_3LE`/`S32_LE`) or raw Native DSD (`DSD_U32_BE`/`LE` up to DSD512+) via **MTU-locked 1360 B Isochronous UDP datagrams** (`SYS_RECVMMSG` batch read, 64-slot reorder ring, selective `NACK` ARQ, 20 Hz `SACK` buffer beacon) with TCP fallback. Includes built-in CLI sender (`--send-sdm-link`) and full [wire protocol specification](docs/SDM-LINK-SPEC.md).
 
 - **Built-In Pure-Go mDNS / Bonjour**
   - Publishes `_http._tcp` (`sdm-ctl.local:8080`), `_raop._tcp` (`<MAC>@<FriendlyName>:5000`), and `_sdmlink._tcp` (`:49153`) with zero `avahi-daemon` / `dbus`.
@@ -48,7 +48,7 @@
 | `49152` | TCP | Built-in UPnP / DLNA MediaRenderer (`description.xml`, SOAP, GENA) |
 | `1900` | UDP | UPnP SSDP multicast discovery (`239.255.255.250`) |
 | `5000` | TCP | Built-in AirPlay 1 (RAOP) RTSP control (+ dynamic UDP audio/control/timing) |
-| `49153` | TCP | Built-in `SDM-Link v1` raw PCM/DSD transport sink |
+| `49153` | TCP/UDP | Built-in `SDM-Link v1` control/fallback (TCP) & Isochronous MTU-locked audio (UDP) |
 | `3483` | UDP/TCP | Outbound Music Assistant / LMS SlimProto discovery & session |
 | `5353` | UDP | Built-in pure-Go mDNS responder (`_http._tcp`, `_raop._tcp`, `_sdmlink._tcp`) |
 
