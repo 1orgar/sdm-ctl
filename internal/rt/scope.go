@@ -190,6 +190,12 @@ func (s *DeterminismScope) RecordPeriod(readWait, writeDur, expectedPeriod time.
 
 // AttributeXRUN determines the most likely root cause when an ALSA XRUN occurs.
 func (s *DeterminismScope) AttributeXRUN() string {
+	return s.AttributeXRUNWithUSB(USBHealthSnapshot{})
+}
+
+// AttributeXRUNWithUSB determines the most likely root cause of an ALSA XRUN,
+// correlating physical USB URB / kmsg anomalies (H8) alongside network and CPU scheduling metrics.
+func (s *DeterminismScope) AttributeXRUNWithUSB(usb USBHealthSnapshot) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -199,6 +205,12 @@ func (s *DeterminismScope) AttributeXRUN() string {
 	}
 
 	switch {
+	case usb.PowerDrops > 0:
+		s.xrunBlame = "usb_power_droop"
+	case usb.CableErrors > 0:
+		s.xrunBlame = "usb_cable_emi"
+	case usb.IsoDrops > 0:
+		s.xrunBlame = "xhci_iso_drop"
 	case s.maxReadWaitUs > expUs*2:
 		s.xrunBlame = "network_stall"
 	case s.involPerSec > 5 || s.lastJitterUs > expUs:
@@ -212,12 +224,14 @@ func (s *DeterminismScope) AttributeXRUN() string {
 
 // Snapshot computes current percentiles and refreshes lightweight Linux sysfs/procfs telemetry.
 func (s *DeterminismScope) Snapshot() ScopeSnapshot {
+	var scratch [latencyWindowSize]int64
+
 	s.mu.Lock()
 	tid := s.rtStatus.AudioTID
 	core := s.rtStatus.AudioCore
 	count := s.ringCount
-	vals := make([]int64, count)
-	copy(vals, s.ring[:count])
+	copy(scratch[:count], s.ring[:count])
+	vals := scratch[:count]
 
 	snap := ScopeSnapshot{
 		RT:               s.rtStatus,

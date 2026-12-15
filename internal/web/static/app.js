@@ -81,6 +81,25 @@
     scopeBlame: $("scope-blame"),
     btnResetScope: $("btn-reset-scope"),
 
+    // Purist Appliance & USB Health (H2, H3, H4, H6, H8)
+    usbHealthPill: $("usb-health-pill"),
+    usbSpeedTag: $("usb-speed-tag"),
+    usbSyncLine: $("usb-sync-line"),
+    usbErrLine: $("usb-err-line"),
+    btnDarkGate: $("btn-dark-gate"),
+    darkGateVal: $("dark-gate-val"),
+    darkGateSub: $("dark-gate-sub"),
+    btnGcFreeze: $("btn-gc-freeze"),
+    gcFreezeVal: $("gc-freeze-val"),
+    gcFreezeSub: $("gc-freeze-sub"),
+    clockHoldBadge: $("clock-hold-badge"),
+    clockHoldSub: $("clock-hold-sub"),
+    holdBtns: Array.from(document.querySelectorAll(".seg-hold")),
+    btnZeroWrite: $("btn-zero-write"),
+    storageVal: $("storage-val"),
+    btnCommitFlash: $("btn-commit-flash"),
+    btnToggleRo: $("btn-toggle-ro"),
+
     // Controls
     dacSelect: $("dac-select"),
     dacCaps: $("dac-caps"),
@@ -128,6 +147,10 @@
   let currentMuted = false;
   let isDraggingVolume = false;
   let slimInputInitialized = false;
+  let currentDarkGate = true;
+  let currentGcFreeze = true;
+  let currentZeroWrite = false;
+  let currentRootRO = false;
 
   const bufHistory = [];
   const jitterHistory = [];
@@ -167,10 +190,23 @@
 
   function classifyStreamMode(s) {
     const alsa = s.alsa || {};
+    const pl = s.player || {};
     const st = alsa.state || "CLOSED";
     const fmt = alsa.format || "";
     const rate = alsa.rate || 0;
     const dsdMode = s.dsd_mode || "native";
+
+    if (pl.clock_hold) {
+      const remSec = ((pl.clock_hold_rem_ms || 0) / 1000).toFixed(1);
+      const hRate = pl.clock_hold_rate || rate;
+      const khz = hRate > 0 ? `${(hRate / 1000).toFixed(hRate % 1000 === 0 ? 0 : 1)} kHz` : "LOCKED";
+      return {
+        kind: "dop",
+        pill: "CLOCK-HOLD · PLL LOCKED",
+        rateMain: khz,
+        rateSub: `${pl.clock_hold_format || fmt || "ZERO-DC"} · ${remSec}s`,
+      };
+    }
 
     if (st === "CLOSED" || rate <= 0) {
       return {
@@ -516,10 +552,105 @@
       network_stall: "NETWORK / HTTP STALL",
       cpu_sched_spike: "CPU SCHEDULING SPIKE",
       usb_alsa_stall: "USB / ALSA BUS STALL",
+      usb_cable_emi: "USB CABLE / EMI (-EPROTO)",
+      usb_power_droop: "5V VBUS POWER DROOP",
+      xhci_iso_drop: "xHCI ISOCHRONOUS DROP",
     };
     const b = d.xrun_blame || "none";
-    els.scopeBlame.textContent = blameMap[b] + (d.last_xrun_blame_at ? ` @ ${d.last_xrun_blame_at}` : "");
+    els.scopeBlame.textContent = (blameMap[b] || b.toUpperCase()) + (d.last_xrun_blame_at ? ` @ ${d.last_xrun_blame_at}` : "");
     els.scopeBlame.className = b === "none" ? "accent-green" : "accent-red";
+  }
+
+  function renderApplianceAndUSB(s) {
+    const usb = s.usb_health || {};
+    const app = s.appliance || {};
+    const dg = app.dark_gate || {};
+    const gcf = app.gc_freeze || {};
+    const stg = app.storage || {};
+    const pl = s.player || {};
+    const holdSec = Number(app.clock_hold_sec ?? 5);
+
+    // H8: USB URB & Isochronous Health
+    const uStatus = usb.status || "no_dac";
+    const pillMap = {
+      healthy: { txt: `USB: HEALTHY (${usb.usb_path || "UAC2"})`, cls: "pipe-state on-upnp" },
+      warn_fullspeed: { txt: "USB: 12M FULL-SPEED WARN", cls: "pipe-state on-slimproto" },
+      err_cable_emi: { txt: "USB: CABLE / EMI FAULT", cls: "pipe-state on-testbench" },
+      err_xhci_iso: { txt: "USB: xHCI ISO UNDERRUN", cls: "pipe-state on-testbench" },
+      err_power_vbus: { txt: "USB: 5V VBUS POWER FAULT", cls: "pipe-state on-testbench" },
+      no_dac: { txt: "USB: NO DAC", cls: "pipe-state" },
+    };
+    const pm = pillMap[uStatus] || pillMap.no_dac;
+    els.usbHealthPill.textContent = pm.txt;
+    els.usbHealthPill.className = pm.cls;
+
+    els.usbSpeedTag.textContent = usb.speed_label || "—";
+    els.usbSpeedTag.className = uStatus === "healthy" ? "accent-green" : (uStatus === "warn_fullspeed" ? "accent-amber" : "accent-cyan");
+    const syncStr = [usb.sync_mode || "UAC2", usb.packet_interval || "", `${usb.urbs_per_sec || 0} URB/s`].filter(Boolean).join(" · ");
+    els.usbSyncLine.textContent = usb.attached ? syncStr : "Ожидание подключения USB-ЦАП";
+    if (usb.last_error) {
+      els.usbErrLine.textContent = `! ${usb.last_error}`;
+      els.usbErrLine.className = "appliance-sub accent-red";
+    } else {
+      const pmInfo = usb.device_power ? ` · PM:${usb.device_power}/${usb.hub_power || "—"}` : "";
+      els.usbErrLine.textContent = `EMI:${usb.cable_errors || 0} · ISO:${usb.iso_drops || 0} · VBUS:${usb.power_drops || 0}${pmInfo}`;
+      els.usbErrLine.className = "appliance-sub";
+    }
+
+    // H2: Dark-Hardware Gate
+    currentDarkGate = dg.enabled !== false;
+    els.btnDarkGate.classList.toggle("active", currentDarkGate);
+    if (!currentDarkGate) {
+      els.btnDarkGate.textContent = "OFF";
+      els.darkGateVal.textContent = "Периферия в штатном режиме ОС";
+    } else if (dg.active) {
+      els.btnDarkGate.textContent = "ENGAGED";
+      els.darkGateVal.textContent = `LED:${dg.leds_blanked || 0} OFF · USB:${dg.usb_ports_locked || 0} ON · WB:${dg.writeback_deferred ? "600s" : "std"}`;
+    } else {
+      els.btnDarkGate.textContent = "ARMED";
+      els.darkGateVal.textContent = "Ожидание ALSA RUNNING (LEDs active)";
+    }
+
+    // H6: GC Freeze & Pre-Pinned Arena
+    currentGcFreeze = gcf.enabled !== false;
+    els.btnGcFreeze.classList.toggle("active", currentGcFreeze);
+    if (!currentGcFreeze) {
+      els.btnGcFreeze.textContent = "OFF";
+    } else if (gcf.frozen) {
+      els.btnGcFreeze.textContent = "FROZEN";
+    } else {
+      els.btnGcFreeze.textContent = "ARMED";
+    }
+    const heapMB = Number(gcf.heap_objects_mb || 0).toFixed(2);
+    els.gcFreezeVal.textContent = `Stream GC: ${gcf.stream_gc_cycles || 0} · Heap: ${heapMB} MB`;
+    els.gcFreezeSub.textContent = currentGcFreeze
+      ? `UI clients: ${gcf.ui_subscribers || 0} (STW=0 при закрытом UI · лимит ${gcf.safety_limit_mb || 64} MB)`
+      : "Стандартный GOGC=100";
+
+    // H4: Universal DAC Clock-Hold
+    els.holdBtns.forEach((b) => b.classList.toggle("active", Number(b.dataset.hold) === holdSec));
+    if (pl.clock_hold) {
+      const rem = ((pl.clock_hold_rem_ms || 0) / 1000).toFixed(1);
+      els.clockHoldBadge.textContent = `HOLDING · ${rem}s`;
+      els.clockHoldBadge.className = "accent-amber";
+    } else if (holdSec > 0) {
+      els.clockHoldBadge.textContent = `ARMED · ${holdSec}s`;
+      els.clockHoldBadge.className = "accent-cyan";
+    } else {
+      els.clockHoldBadge.textContent = "DISABLED";
+      els.clockHoldBadge.className = "";
+    }
+
+    // H3: Zero-Disk-Write & Read-Only RootFS
+    currentZeroWrite = Boolean(stg.zero_disk_write);
+    currentRootRO = Boolean(stg.root_read_only);
+    els.btnZeroWrite.classList.toggle("active", currentZeroWrite);
+    els.btnZeroWrite.textContent = currentZeroWrite ? "RAM-ONLY: ON" : "RAM-ONLY: OFF";
+    const fsMode = currentRootRO ? "RO APPLIANCE" : "RW";
+    els.storageVal.textContent = `${stg.rootfs_type || "fs"} (${fsMode}) · Writes:${stg.flash_writes || 0} Skip:${stg.skipped_writes || 0}`;
+    els.btnCommitFlash.classList.toggle("dirty", Boolean(stg.dirty_in_ram));
+    els.btnCommitFlash.textContent = stg.dirty_in_ram ? "COMMIT FLASH *" : "COMMIT FLASH";
+    els.btnToggleRo.textContent = currentRootRO ? "UNLOCK RW" : "LOCK RO";
   }
 
   function renderStatus(s) {
@@ -545,7 +676,10 @@
     els.pathInput.textContent = s.input_path || "—";
     els.pathOutput.textContent = s.output_path || "—";
 
-    if (st === "RUNNING") {
+    if (s.player && s.player.clock_hold) {
+      els.alsaStateBadge.textContent = "HOLD";
+      els.alsaStateBadge.className = "oled-badge badge-airplay";
+    } else if (st === "RUNNING") {
       els.alsaStateBadge.textContent = "RUNNING";
       els.alsaStateBadge.className = "oled-badge badge-running";
     } else if (st === "XRUN") {
@@ -687,6 +821,7 @@
     }
 
     renderDeterminism(s.determinism);
+    renderApplianceAndUSB(s);
     pushTelemetryHistory(alsa, s.determinism);
   }
 
@@ -757,9 +892,70 @@
     try {
       await apiPost("/scope/reset");
       scopeHistory.length = 0;
-      showToast("Статистика RT Scope сброшена");
+      showToast("Статистика RT Scope и USB сброшена");
     } catch (err) {
       showToast(`Ошибка сброса Scope: ${err.message}`, true);
+    }
+  });
+
+  els.btnDarkGate.addEventListener("click", async () => {
+    const next = !currentDarkGate;
+    try {
+      await apiPost("/appliance/config", { dark_gate: next });
+      showToast(next ? "Dark-Hardware Gate включён" : "Dark-Hardware Gate отключён");
+    } catch (err) {
+      showToast(`Ошибка Dark-Hardware Gate: ${err.message}`, true);
+    }
+  });
+
+  els.btnGcFreeze.addEventListener("click", async () => {
+    const next = !currentGcFreeze;
+    try {
+      await apiPost("/appliance/config", { gc_freeze: next });
+      showToast(next ? "Go GC Freeze включён (STW=0 в headless-режиме)" : "Go GC Freeze отключён");
+    } catch (err) {
+      showToast(`Ошибка GC Freeze: ${err.message}`, true);
+    }
+  });
+
+  els.holdBtns.forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const sec = Number(btn.dataset.hold);
+      try {
+        await apiPost("/appliance/config", { clock_hold_sec: sec });
+        showToast(sec > 0 ? `DAC PLL Clock-Hold: ${sec} сек` : "DAC PLL Clock-Hold отключён");
+      } catch (err) {
+        showToast(`Ошибка Clock-Hold: ${err.message}`, true);
+      }
+    });
+  });
+
+  els.btnZeroWrite.addEventListener("click", async () => {
+    const next = !currentZeroWrite;
+    try {
+      await apiPost("/appliance/config", { zero_disk_write: next });
+      showToast(next ? "Zero-Disk-Write: изменения только в RAM" : "Zero-Disk-Write отключён (авто-сохранение)");
+    } catch (err) {
+      showToast(`Ошибка Zero-Disk-Write: ${err.message}`, true);
+    }
+  });
+
+  els.btnCommitFlash.addEventListener("click", async () => {
+    try {
+      await apiPost("/appliance/commit");
+      showToast("Настройки атомарно записаны на флеш");
+    } catch (err) {
+      showToast(`Ошибка записи на флеш: ${err.message}`, true);
+    }
+  });
+
+  els.btnToggleRo.addEventListener("click", async () => {
+    const wantRO = !currentRootRO;
+    try {
+      await apiPost("/appliance/rootfs", { read_only: wantRO });
+      showToast(wantRO ? "RootFS переведена в Read-Only Appliance (защита от выключения)" : "RootFS переведена в Read-Write");
+    } catch (err) {
+      showToast(`Ошибка переключения RootFS: ${err.message}`, true);
     }
   });
 

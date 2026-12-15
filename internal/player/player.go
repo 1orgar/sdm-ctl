@@ -29,9 +29,13 @@ type Status struct {
 	OutputMode string  `json:"output_mode,omitempty"` // "native", "dop", "pcm"
 	ALSAFormat string  `json:"alsa_format,omitempty"`
 	IOMode     string  `json:"io_mode,omitempty"` // "rw" or "mmap"
-	Elapsed    float64 `json:"elapsed"`
-	Duration   float64 `json:"duration"`
-	Error      string  `json:"error,omitempty"`
+	Elapsed         float64 `json:"elapsed"`
+	Duration        float64 `json:"duration"`
+	ClockHold       bool    `json:"clock_hold,omitempty"`
+	ClockHoldRemMs  int     `json:"clock_hold_rem_ms,omitempty"`
+	ClockHoldFormat string  `json:"clock_hold_format,omitempty"`
+	ClockHoldRate   int     `json:"clock_hold_rate,omitempty"`
+	Error           string  `json:"error,omitempty"`
 }
 
 // PlayOptions configures hardware output parameters for a playback session.
@@ -70,12 +74,30 @@ type Player struct {
 	duration    float64
 	lastErr     string
 
-	cancel     context.CancelFunc
-	done       chan struct{}
-	activeSink AudioSink
-	seekCh     chan float64
-	pauseCond  *sync.Cond
-	paused     bool
+	cancel       context.CancelFunc
+	done         chan struct{}
+	activeSink   AudioSink
+	seekCh       chan float64
+	pauseCond    *sync.Cond
+	paused       bool
+	clockHoldDur time.Duration
+
+	warmMu sync.Mutex
+	warm   *warmALSASink
+
+	gateMu          sync.Mutex
+	onPlaybackState func(active bool, cardIndex int)
+	gateWakeCh      chan struct{}
+	gateWorkerOnce  sync.Once
+	hwStreamActive  bool
+	hwWarmActive    bool
+	hwLastNotified  bool
+	hwCardIndex     int
+
+	// Pre-pinned zero-allocation DMA transfer arenas (H6: 0 heap allocs during playback).
+	dmaArenaIn  [262144]byte
+	dmaArenaOut [262144]byte
+	holdArena   [65536]byte
 }
 
 // New constructs a built-in direct ALSA Player.
@@ -122,9 +144,9 @@ func (p *Player) recordPeriod(readWait, writeDur time.Duration, frames, alsaRate
 	p.scope.RecordPeriod(readWait, writeDur, expected)
 }
 
-// Load sets the active URI to play next, stopping any currently playing stream.
+// Load sets the active URI to play next, stopping any currently playing stream while preserving warm Clock-Hold.
 func (p *Player) Load(uri, title string) {
-	p.Stop()
+	p.stopStreamKeepWarm()
 	p.mu.Lock()
 	p.loadedURI = uri
 	p.loadedTitle = title
@@ -160,7 +182,11 @@ func (p *Player) Play(opts PlayOptions) error {
 		return errors.New("no stream URI loaded")
 	}
 
-	p.Stop()
+	if opts.StartSec > 0 {
+		p.Stop()
+	} else {
+		p.stopStreamKeepWarm()
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -185,7 +211,7 @@ func (p *Player) Play(opts PlayOptions) error {
 // PlayRawPCMStream streams raw little-endian PCM directly from an io.Reader (e.g. built-in AirPlay RAOP)
 // into the unified ALSA engine (supporting S16_LE / S32_LE widening, RW / MMAP, and buffer presets).
 func (p *Player) PlayRawPCMStream(opts PlayOptions, sourceTag, inputPath string, r io.Reader, channels, sampleRate, bitDepth int) error {
-	p.Stop()
+	p.stopStreamKeepWarm()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -220,7 +246,7 @@ func (p *Player) PlayContainerStream(
 	contentLen int64,
 	onEnd func(error),
 ) error {
-	p.Stop()
+	p.stopStreamKeepWarm()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -254,7 +280,7 @@ func (p *Player) PlayRawFrameStream(
 	isDSD bool,
 	onEnd func(error),
 ) error {
-	p.Stop()
+	p.stopStreamKeepWarm()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -339,7 +365,7 @@ func (p *Player) Seek(targetSec float64) error {
 	return nil
 }
 
-// Pause pauses or resumes active playback.
+// Pause pauses or resumes active playback (preserving DAC PLL lock via zero-DC Clock-Hold when enabled).
 func (p *Player) Pause(pause bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -349,7 +375,7 @@ func (p *Player) Pause(pause bool) {
 	p.paused = pause
 	if pause {
 		p.state = "pause"
-		if p.activeSink != nil {
+		if p.activeSink != nil && p.clockHoldDur <= 0 {
 			_ = p.activeSink.Drop()
 		}
 	} else {
@@ -358,8 +384,77 @@ func (p *Player) Pause(pause bool) {
 	p.pauseCond.Broadcast()
 }
 
-// Stop terminates playback and waits until the ALSA hardware device is completely closed.
-func (p *Player) Stop() {
+func (p *Player) waitWhilePaused(ctx context.Context, sink AudioSink, outMode string, channels, alsaRate int) {
+	p.mu.Lock()
+	if !p.paused {
+		p.mu.Unlock()
+		return
+	}
+	holdDur := p.clockHoldDur
+	p.mu.Unlock()
+
+	if holdDur <= 0 || sink == nil {
+		p.mu.Lock()
+		for p.paused && ctx.Err() == nil {
+			p.pauseCond.Wait()
+		}
+		p.mu.Unlock()
+		return
+	}
+
+	// Keep DAC PLL phase-locked with zero-DC silence up to max(holdDur, 15s) while paused.
+	maxHold := holdDur
+	if maxHold < 15*time.Second {
+		maxHold = 15 * time.Second
+	}
+	deadline := time.Now().Add(maxHold)
+	frameBytes := sink.FrameBytes()
+	frames := alsaRate / 100
+	if frames < 128 {
+		frames = 128
+	}
+	if maxF := len(p.holdArena) / frameBytes; frames > maxF {
+		frames = maxF
+	}
+	if frames%2 != 0 {
+		frames--
+	}
+	silBuf := p.holdArena[:frames*frameBytes]
+	fillClicklessSilence(silBuf, outMode, channels, frames, frameBytes)
+	nomDur := 10 * time.Millisecond
+	if alsaRate > 0 {
+		if d := time.Duration(int64(frames) * int64(time.Second) / int64(alsaRate)); d > time.Millisecond {
+			nomDur = d
+		}
+	}
+
+	for {
+		p.mu.Lock()
+		stillPaused := p.paused && ctx.Err() == nil
+		p.mu.Unlock()
+		if !stillPaused {
+			return
+		}
+		if time.Now().After(deadline) {
+			_ = sink.Drop()
+			p.mu.Lock()
+			for p.paused && ctx.Err() == nil {
+				p.pauseCond.Wait()
+			}
+			p.mu.Unlock()
+			return
+		}
+		t0 := time.Now()
+		if err := sink.WriteFrames(silBuf, frames); err != nil {
+			return
+		}
+		if elapsed := time.Since(t0); elapsed < nomDur {
+			time.Sleep(nomDur - elapsed)
+		}
+	}
+}
+
+func (p *Player) stopStreamKeepWarm() {
 	p.mu.Lock()
 	cancel := p.cancel
 	done := p.done
@@ -392,25 +487,47 @@ func (p *Player) Stop() {
 	p.mu.Unlock()
 }
 
-// Status returns a snapshot of the built-in player's state.
+// StopSourceKeepWarm stops an active stream owned by sourceTag while preserving any warm Clock-Hold ALSA sink.
+func (p *Player) StopSourceKeepWarm(sourceTag string) {
+	p.mu.Lock()
+	same := p.source == sourceTag && p.cancel != nil
+	p.mu.Unlock()
+	if same {
+		p.stopStreamKeepWarm()
+	}
+}
+
+// Stop terminates playback, releases any warm Clock-Hold sink, and waits until the ALSA hardware device is completely closed.
+func (p *Player) Stop() {
+	p.stopStreamKeepWarm()
+	p.CloseWarmSink()
+}
+
+// Status returns a snapshot of the built-in player's state, including warm Clock-Hold PLL lock telemetry.
 func (p *Player) Status() Status {
+	holdOn, holdRem, holdFmt, holdRate := p.warmClockHoldStatus()
+
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return Status{
-		State:      p.state,
-		Source:     p.source,
-		URI:        p.loadedURI,
-		Title:      p.loadedTitle,
-		StreamKind: p.streamKind,
-		IsDoPInput: p.isDoPInput,
-		InputPath:  p.inputPath,
-		OutputPath: p.outputPath,
-		OutputMode: p.outputMode,
-		ALSAFormat: p.alsaFormat,
-		IOMode:     p.ioMode,
-		Elapsed:    p.elapsed,
-		Duration:   p.duration,
-		Error:      p.lastErr,
+		State:           p.state,
+		Source:          p.source,
+		URI:             p.loadedURI,
+		Title:           p.loadedTitle,
+		StreamKind:      p.streamKind,
+		IsDoPInput:      p.isDoPInput,
+		InputPath:       p.inputPath,
+		OutputPath:      p.outputPath,
+		OutputMode:      p.outputMode,
+		ALSAFormat:      p.alsaFormat,
+		IOMode:          p.ioMode,
+		Elapsed:         p.elapsed,
+		Duration:        p.duration,
+		ClockHold:       holdOn && p.state == "stop",
+		ClockHoldRemMs:  holdRem,
+		ClockHoldFormat: holdFmt,
+		ClockHoldRate:   holdRate,
+		Error:           p.lastErr,
 	}
 }
 
@@ -418,6 +535,7 @@ func (p *Player) Status() Status {
 type gaplessSink struct {
 	sink     AudioSink
 	format   uint32
+	outMode  string
 	channels int
 	rate     int
 }
@@ -454,13 +572,14 @@ func (p *Player) playLoop(ctx context.Context, done chan struct{}, seekCh chan f
 	defer close(done)
 	defer p.pinAudioThread()()
 
-	var gs gaplessSink
+	var (
+		gs      gaplessSink
+		loopErr error
+	)
 	defer func() {
-		if ctx.Err() != nil {
-			gs.dropAndClose()
-		} else {
-			gs.drainAndClose()
-		}
+		allowHold := ctx.Err() == nil && loopErr == nil
+		p.releaseOrParkSink(gs.sink, opts, gs.outMode, gs.channels, gs.rate, allowHold, ctx.Err() != nil)
+		gs.sink = nil
 		p.mu.Lock()
 		p.activeSink = nil
 		p.cancel = nil
@@ -480,6 +599,7 @@ func (p *Player) playLoop(ctx context.Context, done chan struct{}, seekCh chan f
 		err := p.streamOne(ctx, seekCh, &gs, curURI, opts, startSec)
 		startSec = 0 // only apply initial startSec to the first track
 		if err != nil && !errors.Is(err, context.Canceled) {
+			loopErr = err
 			p.logger.Error("stream playback error", "uri", curURI, "err", err)
 			p.mu.Lock()
 			p.lastErr = err.Error()
@@ -522,7 +642,7 @@ func (p *Player) streamOne(ctx context.Context, seekCh chan float64, gs *gapless
 
 	// True gapless: reuse already-open ALSA sink when format, channels, and frame rate match!
 	reused := false
-	if matchedFmt, ok := gs.matches(candidates, info.Channels, alsaRate); ok {
+	if matchedFmt, ok := gs.matches(candidates, info.Channels, alsaRate); ok && gs.outMode == outMode {
 		reused = true
 		p.logger.Info("gapless handoff on existing ALSA stream",
 			"uri", uri,
@@ -532,30 +652,16 @@ func (p *Player) streamOne(ctx context.Context, seekCh chan float64, gs *gapless
 		)
 	} else {
 		gs.drainAndClose()
-		var (
-			newSink AudioSink
-			openErr error
-		)
-		for _, f := range candidates {
-			newSink, openErr = p.openSinkFn(SinkConfig{
-				CardIndex:    opts.CardIndex,
-				Format:       f,
-				Channels:     info.Channels,
-				Rate:         alsaRate,
-				BufferPreset: opts.BufferPreset,
-				IOMode:       opts.IOMode,
-			})
-			if openErr == nil {
-				gs.sink = newSink
-				gs.format = f
-				gs.channels = info.Channels
-				gs.rate = alsaRate
-				break
-			}
-		}
-		if gs.sink == nil {
+		newSink, warmReused, openErr := p.acquireOrOpenSink(opts, candidates, outMode, info.Channels, alsaRate)
+		if newSink == nil {
 			return fmt.Errorf("open ALSA sink (%s %s @ %dHz): %w", info.Kind, outMode, alsaRate, openErr)
 		}
+		reused = warmReused
+		gs.sink = newSink
+		gs.format = newSink.Format()
+		gs.outMode = outMode
+		gs.channels = info.Channels
+		gs.rate = alsaRate
 	}
 
 	src, err := buildFrameSource(hs, info, gs.format, outMode)
@@ -601,10 +707,10 @@ func (p *Player) streamOne(ctx context.Context, seekCh chan float64, gs *gapless
 	}
 
 	chunkFrames := gs.sink.PeriodFrames()
-	if chunkFrames <= 0 || chunkFrames > 65536 {
+	if chunkFrames <= 0 || chunkFrames > 32768 {
 		chunkFrames = 4096
 	}
-	buf := make([]byte, chunkFrames*gs.sink.FrameBytes())
+	buf := p.dmaBufIn(chunkFrames * gs.sink.FrameBytes())
 
 	for {
 		if ctx.Err() != nil {
@@ -628,12 +734,8 @@ func (p *Player) streamOne(ctx context.Context, seekCh chan float64, gs *gapless
 		default:
 		}
 
-		// Wait cleanly while paused.
-		p.mu.Lock()
-		for p.paused && ctx.Err() == nil {
-			p.pauseCond.Wait()
-		}
-		p.mu.Unlock()
+		// Wait cleanly while paused (maintaining zero-DC DAC Clock-Hold when enabled).
+		p.waitWhilePaused(ctx, gs.sink, outMode, info.Channels, alsaRate)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -782,23 +884,7 @@ func (p *Player) playRawPCMLoop(ctx context.Context, done chan struct{}, opts Pl
 	}
 	candidates, outMode, alsaRate := planALSAOutput(opts.DSDMode, opts.DACFormats, info)
 
-	var (
-		sink    AudioSink
-		openErr error
-	)
-	for _, f := range candidates {
-		sink, openErr = p.openSinkFn(SinkConfig{
-			CardIndex:    opts.CardIndex,
-			Format:       f,
-			Channels:     channels,
-			Rate:         alsaRate,
-			BufferPreset: opts.BufferPreset,
-			IOMode:       opts.IOMode,
-		})
-		if openErr == nil {
-			break
-		}
-	}
+	sink, _, openErr := p.acquireOrOpenSink(opts, candidates, outMode, channels, alsaRate)
 	if sink == nil {
 		p.logger.Error("open ALSA sink for AirPlay stream failed", "err", openErr)
 		p.mu.Lock()
@@ -811,8 +897,10 @@ func (p *Player) playRawPCMLoop(ctx context.Context, done chan struct{}, opts Pl
 		return
 	}
 
+	var writeErr error
 	defer func() {
-		_ = sink.Close()
+		allowHold := ctx.Err() == nil && writeErr == nil
+		p.releaseOrParkSink(sink, opts, outMode, channels, alsaRate, allowHold, true)
 		p.mu.Lock()
 		p.activeSink = nil
 		p.cancel = nil
@@ -852,7 +940,7 @@ func (p *Player) playRawPCMLoop(ctx context.Context, done chan struct{}, opts Pl
 	if chunkFrames <= 0 || chunkFrames > 8192 {
 		chunkFrames = 1408 // 4x352 AirPlay packets
 	}
-	buf := make([]byte, chunkFrames*sink.FrameBytes())
+	buf := p.dmaBufIn(chunkFrames * sink.FrameBytes())
 	var totalFrames uint64
 
 	for {
@@ -865,6 +953,7 @@ func (p *Player) playRawPCMLoop(ctx context.Context, done chan struct{}, opts Pl
 		if frames > 0 {
 			tWrite := time.Now()
 			if err := sink.WriteFrames(buf, frames); err != nil {
+				writeErr = err
 				if ctx.Err() == nil {
 					p.logger.Warn("AirPlay ALSA write error", "err", err)
 				}
@@ -924,35 +1013,15 @@ func (p *Player) playContainerLoop(
 	}
 
 	candidates, outMode, alsaRate := planALSAOutput(opts.DSDMode, opts.DACFormats, info)
-	var (
-		sink    AudioSink
-		openErr error
-	)
-	for _, f := range candidates {
-		sink, openErr = p.openSinkFn(SinkConfig{
-			CardIndex:    opts.CardIndex,
-			Format:       f,
-			Channels:     info.Channels,
-			Rate:         alsaRate,
-			BufferPreset: opts.BufferPreset,
-			IOMode:       opts.IOMode,
-		})
-		if openErr == nil {
-			break
-		}
-	}
+	sink, _, openErr := p.acquireOrOpenSink(opts, candidates, outMode, info.Channels, alsaRate)
 	if sink == nil {
 		playErr = fmt.Errorf("open ALSA sink (%s %s @ %dHz): %w", info.Kind, outMode, alsaRate, openErr)
 		p.logger.Error("container ALSA open failed", "err", playErr)
 		return
 	}
 	defer func() {
-		if ctx.Err() != nil {
-			_ = sink.Drop()
-		} else {
-			_ = sink.Drain()
-		}
-		_ = sink.Close()
+		allowHold := ctx.Err() == nil && playErr == nil
+		p.releaseOrParkSink(sink, opts, outMode, info.Channels, alsaRate, allowHold, ctx.Err() != nil)
 	}()
 
 	src, err := buildFrameSource(br, info, sink.Format(), outMode)
@@ -975,10 +1044,10 @@ func (p *Player) playContainerLoop(
 	p.mu.Unlock()
 
 	chunkFrames := sink.PeriodFrames()
-	if chunkFrames <= 0 || chunkFrames > 65536 {
+	if chunkFrames <= 0 || chunkFrames > 32768 {
 		chunkFrames = 4096
 	}
-	buf := make([]byte, chunkFrames*sink.FrameBytes())
+	buf := p.dmaBufIn(chunkFrames * sink.FrameBytes())
 	var totalFrames uint64
 
 	for {
@@ -986,11 +1055,7 @@ func (p *Player) playContainerLoop(
 			playErr = ctx.Err()
 			return
 		}
-		p.mu.Lock()
-		for p.paused && ctx.Err() == nil {
-			p.pauseCond.Wait()
-		}
-		p.mu.Unlock()
+		p.waitWhilePaused(ctx, sink, outMode, info.Channels, alsaRate)
 		if ctx.Err() != nil {
 			playErr = ctx.Err()
 			return
@@ -1064,41 +1129,27 @@ func (p *Player) playRawFrameLoop(
 		candidates = append(candidates, FmtDSDU32BE)
 	}
 
-	var (
-		sink    AudioSink
-		openErr error
-	)
-	for _, f := range candidates {
-		sink, openErr = p.openSinkFn(SinkConfig{
-			CardIndex:    opts.CardIndex,
-			Format:       f,
-			Channels:     channels,
-			Rate:         alsaRate,
-			BufferPreset: opts.BufferPreset,
-			IOMode:       opts.IOMode,
-		})
-		if openErr == nil {
-			break
-		}
+	outMode := "pcm"
+	if isDSD {
+		outMode = "native"
 	}
+	sink, _, openErr := p.acquireOrOpenSink(opts, candidates, outMode, channels, alsaRate)
 	if sink == nil {
 		playErr = fmt.Errorf("open ALSA sink for raw frame stream (%s @ %dHz): %w", FormatName(reqFmt), alsaRate, openErr)
 		p.logger.Error("raw frame ALSA open failed", "err", playErr)
 		return
 	}
 	defer func() {
-		_ = sink.Drop()
-		_ = sink.Close()
+		allowHold := ctx.Err() == nil && playErr == nil
+		p.releaseOrParkSink(sink, opts, outMode, channels, alsaRate, allowHold, ctx.Err() != nil)
 	}()
 
-	outMode := "pcm"
 	khz := fmt.Sprintf("%.1f kHz", float64(alsaRate)/1000.0)
 	if alsaRate%1000 == 0 {
 		khz = fmt.Sprintf("%d kHz", alsaRate/1000)
 	}
 	outLabel := fmt.Sprintf("PCM Direct · %s (%s)", FormatName(sink.Format()), khz)
 	if isDSD {
-		outMode = "native"
 		outLabel = fmt.Sprintf("Native %s · %s (%s/fr)", dsdRateTag(alsaRate*32), FormatName(sink.Format()), khz)
 	}
 
@@ -1118,10 +1169,10 @@ func (p *Player) playRawFrameLoop(
 
 	inFrameBytes := BytesPerSample(reqFmt) * channels
 	outFrameBytes := sink.FrameBytes()
-	inBuf := make([]byte, chunkFrames*inFrameBytes)
+	inBuf := p.dmaBufIn(chunkFrames * inFrameBytes)
 	outBuf := inBuf
 	if sink.Format() != reqFmt {
-		outBuf = make([]byte, chunkFrames*outFrameBytes)
+		outBuf = p.dmaBufOut(chunkFrames * outFrameBytes)
 	}
 
 	var totalFrames uint64
@@ -1238,9 +1289,11 @@ func (p *Player) playTestbenchLoop(ctx context.Context, done chan struct{}, opts
 		p.mu.Unlock()
 		return
 	}
+	p.setStreamHardwareActive(true, opts.CardIndex)
 	defer func() {
 		_ = sink.Drop()
 		_ = sink.Close()
+		p.setStreamHardwareActive(false, opts.CardIndex)
 		p.mu.Lock()
 		p.activeSink = nil
 		p.cancel = nil
@@ -1266,7 +1319,7 @@ func (p *Player) playTestbenchLoop(ctx context.Context, done chan struct{}, opts
 	if chunkFrames <= 0 || chunkFrames > 32768 {
 		chunkFrames = 2048
 	}
-	buf := make([]byte, chunkFrames*sink.FrameBytes())
+	buf := p.dmaBufIn(chunkFrames * sink.FrameBytes())
 	var totalFrames uint64
 
 	for {

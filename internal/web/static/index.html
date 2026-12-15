@@ -250,6 +250,74 @@
     </div>
   </section>
 
+  <!-- PURIST APPLIANCE & USB ISOCHRONOUS HARDWARE GUARD (H2, H3, H4, H6, H8) -->
+  <section class="card card-full">
+    <div class="card-header">
+      <h2>Purist Hardware Guard &amp; Zero-Write Appliance — USB URB · Dark Gate · Clock-Hold · GC Freeze</h2>
+      <span id="usb-health-pill" class="pipe-state on-upnp">USB: HEALTHY</span>
+    </div>
+
+    <div class="appliance-grid mono">
+      <!-- H8: USB URB / Isochronous Health -->
+      <div class="appliance-tile">
+        <div class="appliance-top">
+          <span class="appliance-title">USB URB &amp; Isochronous Bus</span>
+          <span id="usb-speed-tag" class="accent-cyan">480M HIGH-SPEED</span>
+        </div>
+        <div id="usb-sync-line" class="appliance-val">ASYNC · 125 us · 0 URB/s</div>
+        <div id="usb-err-line" class="appliance-sub">EMI/CRC: 0 · xHCI ISO: 0 · VBUS: 0</div>
+      </div>
+
+      <!-- H2: Dark-Hardware Gate -->
+      <div class="appliance-tile">
+        <div class="appliance-top">
+          <span class="appliance-title">Dark-Hardware Gate</span>
+          <button id="btn-dark-gate" class="bp-pill active" type="button">ARMED</button>
+        </div>
+        <div id="dark-gate-val" class="appliance-val">LEDs · USB-PM · MMC Writeback</div>
+        <div id="dark-gate-sub" class="appliance-sub">Авто-гашение периферии при ALSA RUNNING</div>
+      </div>
+
+      <!-- H6: GC Freeze & Pre-Pinned Arena -->
+      <div class="appliance-tile">
+        <div class="appliance-top">
+          <span class="appliance-title">GC Freeze &amp; DMA Arena</span>
+          <button id="btn-gc-freeze" class="bp-pill active" type="button">ARMED</button>
+        </div>
+        <div id="gc-freeze-val" class="appliance-val">Stream GC: 0 · Heap: 0.0 MB</div>
+        <div id="gc-freeze-sub" class="appliance-sub">Pre-pinned 2×256 KB · STW=0 без UI</div>
+      </div>
+
+      <!-- H4: Universal DAC Clock-Hold -->
+      <div class="appliance-tile">
+        <div class="appliance-top">
+          <span class="appliance-title">DAC PLL Clock-Hold</span>
+          <span id="clock-hold-badge" class="accent-cyan">5s WINDOW</span>
+        </div>
+        <div class="segmented segmented-4" role="group" aria-label="DAC Clock-Hold">
+          <button class="seg-btn seg-mini seg-hold" type="button" data-hold="0"><span>Off</span></button>
+          <button class="seg-btn seg-mini seg-hold" type="button" data-hold="3"><span>3s</span></button>
+          <button class="seg-btn seg-mini seg-hold" type="button" data-hold="5"><span>5s</span></button>
+          <button class="seg-btn seg-mini seg-hold" type="button" data-hold="10"><span>10s</span></button>
+        </div>
+        <div id="clock-hold-sub" class="appliance-sub">0x69 DSD / DoP / 0x00 PCM удержание PLL</div>
+      </div>
+
+      <!-- H3: Zero-Disk-Write & Read-Only RootFS -->
+      <div class="appliance-tile">
+        <div class="appliance-top">
+          <span class="appliance-title">Zero-Disk-Write &amp; RootFS</span>
+          <button id="btn-zero-write" class="bp-pill" type="button">RAM-ONLY: OFF</button>
+        </div>
+        <div id="storage-val" class="appliance-val">RootFS: ext4 (RW) · Writes: 0</div>
+        <div class="appliance-actions">
+          <button id="btn-commit-flash" class="btn-mini" type="button" title="Транзакционный сброс настроек на флеш (MS_REMOUNT rw→fsync→ro)">COMMIT FLASH</button>
+          <button id="btn-toggle-ro" class="btn-mini" type="button" title="Переключить корневую ФС между Read-Only (Appliance) и Read-Write">LOCK RO</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <!-- HARDWARE / MODE + DAC TESTBENCH -->
   <section class="grid">
     <section class="card">

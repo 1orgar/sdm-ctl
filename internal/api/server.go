@@ -51,6 +51,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/testbench/start", s.handleTestbenchStart)
 	s.mux.HandleFunc("POST /api/v1/testbench/stop", s.handleTestbenchStop)
 	s.mux.HandleFunc("POST /api/v1/testbench/sweep", s.handleTestbenchSweep)
+	s.mux.HandleFunc("POST /api/v1/appliance/config", s.handleApplianceConfig)
+	s.mux.HandleFunc("POST /api/v1/appliance/commit", s.handleApplianceCommit)
+	s.mux.HandleFunc("POST /api/v1/appliance/rootfs", s.handleApplianceRootFS)
 
 	staticFS, err := fs.Sub(web.StaticFiles, "static")
 	if err != nil {

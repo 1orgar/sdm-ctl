@@ -59,7 +59,14 @@ type openALSAPipe struct {
 	isDSD      bool
 }
 
-func (p *openALSAPipe) close() {
+func (p *openALSAPipe) closeEOF() {
+	if p.pw != nil {
+		_ = p.pw.Close()
+		p.pw = nil
+	}
+}
+
+func (p *openALSAPipe) closeAbort() {
 	if p.pw != nil {
 		_ = p.pw.Close()
 		p.pw = nil
@@ -88,6 +95,10 @@ type Server struct {
 	activeConn net.Conn
 	udpSess    atomic.Pointer[activeUDPSession]
 	info       SessionInfo
+
+	// Pre-pinned streaming arenas (H6: 0 heap allocations across segments / In-Band SDMR).
+	reusableRing    *udpReorderRing
+	tcpPayloadArena [131072]byte
 }
 
 // NewServer constructs an SDM-Link v1 receiver.
@@ -96,9 +107,10 @@ func NewServer(listenAddr string, backend Backend, logger *slog.Logger) *Server 
 		listenAddr = DefaultListenAddr
 	}
 	return &Server{
-		listenAddr: listenAddr,
-		backend:    backend,
-		logger:     logger,
+		listenAddr:   listenAddr,
+		backend:      backend,
+		logger:       logger,
+		reusableRing: newUDPReorderRing(false, DefaultUDPPayload),
 	}
 }
 
@@ -332,7 +344,6 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	var pipe openALSAPipe
 	defer func() {
 		s.udpSess.Store(nil)
-		pipe.close()
 		s.mu.Lock()
 		wasCurrent := s.activeConn == conn
 		if wasCurrent {
@@ -340,8 +351,15 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			s.info = SessionInfo{}
 		}
 		s.mu.Unlock()
-		if wasCurrent {
-			s.backend.StopSDMLinkStream()
+
+		if ctx.Err() != nil || !wasCurrent {
+			pipe.closeAbort()
+			if wasCurrent {
+				s.backend.StopSDMLinkStream()
+			}
+		} else {
+			// Signal clean EOF on pipe writer so Player finishes tail frames and enters warm DAC Clock-Hold!
+			pipe.closeEOF()
 		}
 	}()
 
@@ -389,7 +407,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			pipe.isDSD == isDSD {
 			gaplessReused = true
 		} else {
-			pipe.close()
+			pipe.closeEOF()
 			pr, pw := io.Pipe()
 			if err := s.backend.StartSDMLinkStream(title, inputPath, pr, alsaFmt, int(curHdr.Channels), int(curHdr.SampleRate), isDSD); err != nil {
 				_ = pw.Close()
@@ -483,7 +501,7 @@ func (s *Server) serveTCPSegment(
 	frameBytes := player.BytesPerSample(alsaFmt) * int(hdr.Channels)
 	silenceChunk := makeSilenceChunk(frameBytes, int(hdr.SampleRate), isDSD)
 
-	var buf []byte
+	buf := s.tcpPayloadArena[:]
 	for {
 		if ctx.Err() != nil {
 			return SessionHeader{}, false
@@ -585,7 +603,8 @@ func (s *Server) serveUDPIsoSegment(
 ) (SessionHeader, bool) {
 	sessID := s.allocSessionID()
 	frameBytes := player.BytesPerSample(alsaFmt) * int(hdr.Channels)
-	ring := newUDPReorderRing(isDSD, OptimalUDPPayloadBytes(frameBytes))
+	ring := s.reusableRing
+	ring.Reset(isDSD, OptimalUDPPayloadBytes(frameBytes))
 
 	us := &activeUDPSession{
 		id:       sessID,

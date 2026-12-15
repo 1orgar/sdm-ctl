@@ -198,3 +198,124 @@ func TestHTTPRangeSeekOnWAV(t *testing.T) {
 		t.Fatalf("frames after 0.5s seek = %d, want 22050", total)
 	}
 }
+
+func TestUniversalClockHoldWarmSinkReuseAndRateSwitch(t *testing.T) {
+	wav44A := makeTestWAV(44100, 1000)
+	wav44B := makeTestWAV(44100, 1200)
+	wav96 := makeTestWAV(96000, 800)
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	pl := New(logger)
+	pl.SetClockHold(2 * time.Second)
+	defer pl.Stop()
+
+	var (
+		mu         sync.Mutex
+		sinks      []*recordingSink
+		gateActive bool
+	)
+	pl.SetPlaybackStateHook(func(active bool, _ int) {
+		mu.Lock()
+		gateActive = active
+		mu.Unlock()
+	})
+	pl.openSinkFn = func(cfg SinkConfig) (AudioSink, error) {
+		s := &recordingSink{cfg: cfg, frameBytes: BytesPerSample(cfg.Format) * cfg.Channels}
+		mu.Lock()
+		sinks = append(sinks, s)
+		mu.Unlock()
+		return s, nil
+	}
+
+	opts := PlayOptions{
+		CardIndex:    1,
+		DSDMode:      "native",
+		BufferPreset: BufferPresetBalanced,
+		IOMode:       IOModeRW,
+		DACFormats:   []string{"S16_LE", "S32_LE"},
+	}
+
+	// Track 1 via PlayContainerStream (Music Assistant / SlimProto pattern — separate stream per track!)
+	done1 := make(chan struct{})
+	if err := pl.PlayContainerStream(opts, "slimproto", "Track 1", io.NopCloser(bytes.NewReader(wav44A)), "audio/wav", int64(len(wav44A)), func(error) {
+		close(done1)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-done1
+
+	// Immediately after Track 1 ends, sink MUST remain open in warm Clock-Hold state (closed == 0)!
+	stHold := pl.Status()
+	if !stHold.ClockHold || stHold.ClockHoldRate != 44100 {
+		t.Fatalf("expected warm ClockHold @ 44100 Hz after Track 1, got %+v", stHold)
+	}
+	mu.Lock()
+	if len(sinks) != 1 || sinks[0].closed != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 1 open sink in Clock-Hold, got len=%d closed=%d", len(sinks), sinks[0].closed)
+	}
+	mu.Unlock()
+
+	time.Sleep(40 * time.Millisecond)
+
+	// Track 2 at SAME 44.1 kHz rate -> MUST claim the warm sink in 0ms without opening a second ALSA sink!
+	done2 := make(chan struct{})
+	if err := pl.PlayContainerStream(opts, "slimproto", "Track 2", io.NopCloser(bytes.NewReader(wav44B)), "audio/wav", int64(len(wav44B)), func(error) {
+		close(done2)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-done2
+
+	mu.Lock()
+	if len(sinks) != 1 || sinks[0].closed != 0 {
+		mu.Unlock()
+		t.Fatalf("expected warm sink reuse (1 total open, 0 closes), got len=%d closed=%d", len(sinks), sinks[0].closed)
+	}
+	mu.Unlock()
+
+	// Track 3 at DIFFERENT 96 kHz rate -> MUST cleanly close 44.1k warm sink and open 96k sink!
+	done3 := make(chan struct{})
+	if err := pl.PlayContainerStream(opts, "slimproto", "Track 3 (96k)", io.NopCloser(bytes.NewReader(wav96)), "audio/wav", int64(len(wav96)), func(error) {
+		close(done3)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-done3
+
+	mu.Lock()
+	if len(sinks) != 2 || sinks[0].closed != 1 || sinks[1].closed != 0 {
+		mu.Unlock()
+		t.Fatalf("expected rate switch to close sink[0] and keep sink[1] warm, got len=%d s0.closed=%d s1.closed=%d",
+			len(sinks), sinks[0].closed, sinks[1].closed)
+	}
+	mu.Unlock()
+
+	// Explicit Stop() releases warm Clock-Hold immediately.
+	pl.Stop()
+	time.Sleep(15 * time.Millisecond)
+	mu.Lock()
+	s1Closed := sinks[1].closed
+	finalGate := gateActive
+	mu.Unlock()
+	if s1Closed != 1 || pl.Status().ClockHold || finalGate {
+		t.Fatalf("expected Stop() to close warm sink & release hardware gate, closed=%d hold=%v gate=%v",
+			s1Closed, pl.Status().ClockHold, finalGate)
+	}
+}
+
+func TestFillClicklessSilenceDoPAndDSD(t *testing.T) {
+	var dsd [16]byte
+	fillClicklessSilence(dsd[:], "native", 2, 2, 8)
+	for i, b := range dsd {
+		if b != 0x69 {
+			t.Fatalf("native DSD silence byte[%d] = 0x%02x, want 0x69", i, b)
+		}
+	}
+
+	var dop [16]byte // 2 stereo S32_LE frames = 16 bytes
+	fillClicklessSilence(dop[:], "dop", 2, 2, 8)
+	if dop[3] != 0x05 || dop[7] != 0x05 || dop[11] != 0xFA || dop[15] != 0xFA || dop[1] != 0x69 || dop[2] != 0x69 {
+		t.Fatalf("unexpected DoP zero-DC silence frame pattern: % x", dop)
+	}
+}

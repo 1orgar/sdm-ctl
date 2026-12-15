@@ -1,6 +1,9 @@
 package rt
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -35,9 +38,189 @@ func TestDeterminismScopePercentilesAndBlame(t *testing.T) {
 		t.Fatalf("expected network_stall blame, got %q", blame)
 	}
 
+	// Physical USB cable/EMI error overrides generic blame.
+	if blame := sc.AttributeXRUNWithUSB(USBHealthSnapshot{CableErrors: 1}); blame != "usb_cable_emi" {
+		t.Fatalf("expected usb_cable_emi blame, got %q", blame)
+	}
+
 	sc.ResetStats()
 	snap2 := sc.Snapshot()
 	if snap2.Samples != 0 || snap2.XRUNBlame != "none" {
 		t.Fatalf("reset failed: %+v", snap2)
+	}
+}
+
+func TestDarkGateEngageAndRestore(t *testing.T) {
+	tmp := t.TempDir()
+	sysRoot := filepath.Join(tmp, "sys")
+	procRoot := filepath.Join(tmp, "proc")
+
+	// Mock LED sysfs: /sys/class/leds/status_led
+	ledDir := filepath.Join(sysRoot, "class", "leds", "status_led")
+	if err := os.MkdirAll(ledDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(ledDir, "trigger"), []byte("none usb-host [heartbeat] mmc0\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(ledDir, "brightness"), []byte("1\n"), 0o644)
+
+	// Mock USB hub & DAC sysfs: /sys/devices/usb2/2-1/2-1:1.0
+	hubPower := filepath.Join(sysRoot, "devices", "usb2", "power")
+	dacPower := filepath.Join(sysRoot, "devices", "usb2", "2-1", "power")
+	dacIface := filepath.Join(sysRoot, "devices", "usb2", "2-1", "2-1:1.0")
+	soundCardDir := filepath.Join(sysRoot, "class", "sound", "card1")
+	for _, d := range []string{hubPower, dacPower, dacIface, soundCardDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(hubPower, "control"), []byte("auto\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dacPower, "control"), []byte("auto\n"), 0o644)
+	_ = os.Symlink(dacIface, filepath.Join(soundCardDir, "device"))
+
+	// Mock VM dirty_writeback_centisecs
+	vmDir := filepath.Join(procRoot, "sys", "vm")
+	_ = os.MkdirAll(vmDir, 0o755)
+	wbFile := filepath.Join(vmDir, "dirty_writeback_centisecs")
+	_ = os.WriteFile(wbFile, []byte("500\n"), 0o644)
+
+	gate := newDarkGateWithRoots(sysRoot, procRoot, true, false, nil)
+	gate.SetStreaming(true, 1)
+
+	st := gate.Status()
+	if !st.Active || st.LEDsBlanked != 1 || st.USBPortsLocked != 2 || !st.WritebackDeferred {
+		t.Fatalf("unexpected DarkGate active status: %+v", st)
+	}
+
+	if got := readTrimFile(filepath.Join(ledDir, "trigger")); got != "none" {
+		t.Fatalf("expected LED trigger=none, got %q", got)
+	}
+	if got := readTrimFile(filepath.Join(hubPower, "control")); got != "on" {
+		t.Fatalf("expected hub power/control=on, got %q", got)
+	}
+	if got := readTrimFile(filepath.Join(dacPower, "control")); got != "on" {
+		t.Fatalf("expected DAC power/control=on, got %q", got)
+	}
+	if got := readTrimFile(wbFile); got != "60000" {
+		t.Fatalf("expected dirty_writeback_centisecs=60000, got %q", got)
+	}
+
+	// Disengage when streaming stops -> everything must return to original values.
+	gate.SetStreaming(false, 1)
+	if gate.Status().Active {
+		t.Fatalf("expected DarkGate inactive after stream stop")
+	}
+	if got := readTrimFile(filepath.Join(ledDir, "trigger")); got != "heartbeat" {
+		t.Fatalf("expected restored LED trigger=heartbeat, got %q", got)
+	}
+	if got := readTrimFile(filepath.Join(hubPower, "control")); got != "auto" {
+		t.Fatalf("expected restored hub power/control=auto, got %q", got)
+	}
+	if got := readTrimFile(wbFile); got != "500" {
+		t.Fatalf("expected restored dirty_writeback_centisecs=500, got %q", got)
+	}
+}
+
+func TestGCFreezeControllerHeadlessAndUIUnfreeze(t *testing.T) {
+	gc := NewGCFreezeController(true, nil)
+	defer gc.Shutdown()
+
+	// Headless stream (0 UI subscribers) -> must freeze GC.
+	gc.Update(true, 0)
+	st := gc.Status()
+	if !st.Frozen || !st.Streaming || st.StreamGCCycles != 0 {
+		t.Fatalf("expected GC frozen during headless stream, got %+v", st)
+	}
+
+	// Connecting a Web UI SSE subscriber -> must temporarily unfreeze GC.
+	gc.Update(true, 1)
+	if gc.Status().Frozen {
+		t.Fatalf("expected GC unfrozen when UI subscriber connects")
+	}
+
+	// Closing Web UI while stream continues -> freezes again.
+	gc.Update(true, 0)
+	if !gc.Status().Frozen {
+		t.Fatalf("expected GC re-frozen when UI subscriber disconnects")
+	}
+
+	// Stopping stream -> unfreezes cleanly.
+	gc.Update(false, 0)
+	if gc.Status().Frozen {
+		t.Fatalf("expected GC unfrozen when stream stops")
+	}
+}
+
+func TestUSBHealthMonitorSysfsAndKernelClassification(t *testing.T) {
+	tmp := t.TempDir()
+	sysRoot := filepath.Join(tmp, "sys")
+	procAsound := filepath.Join(tmp, "proc_asound")
+
+	usbHub := filepath.Join(sysRoot, "devices", "usb2")
+	usbDev := filepath.Join(usbHub, "2-1")
+	usbIf := filepath.Join(usbDev, "2-1:1.0")
+	cardLinkDir := filepath.Join(sysRoot, "class", "sound", "card1")
+	cardProcDir := filepath.Join(procAsound, "card1")
+	for _, d := range []string{
+		filepath.Join(usbHub, "power"),
+		filepath.Join(usbDev, "power"),
+		usbIf,
+		cardLinkDir,
+		cardProcDir,
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.Symlink(usbIf, filepath.Join(cardLinkDir, "device"))
+	_ = os.WriteFile(filepath.Join(usbDev, "urbnum"), []byte("1000\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(usbDev, "speed"), []byte("480\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(usbDev, "idVendor"), []byte("152a\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(usbDev, "idProduct"), []byte("85dd\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(usbDev, "power", "control"), []byte("on\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(usbHub, "power", "control"), []byte("on\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(cardProcDir, "stream0"), []byte(`Playback:
+  Status: Running
+  Interface 1
+    Altset 1
+    Format: S32_LE
+    Endpoint: 0x01 (1 OUT) (ASYNC)
+    Data packet interval: 125 us
+    Sync Endpoint: 0x81 (1 IN)
+`), 0o644)
+
+	mon := newUSBHealthMonitorWithRoots(sysRoot, procAsound)
+	s1 := mon.Sample(1, true)
+	if !s1.Attached || s1.Status != "healthy" || s1.SpeedMbps != 480 || s1.VIDPID != "152a:85dd" {
+		t.Fatalf("unexpected USB snapshot: %+v", s1)
+	}
+	if s1.PacketInterval != "125 us" || !strings.HasPrefix(s1.SyncMode, "ASYNC") {
+		t.Fatalf("unexpected stream0 parse: interval=%q sync=%q", s1.PacketInterval, s1.SyncMode)
+	}
+
+	time.Sleep(220 * time.Millisecond)
+	_ = os.WriteFile(filepath.Join(usbDev, "urbnum"), []byte("1400\n"), 0o644)
+	s2 := mon.Sample(1, true)
+	if s2.URBsPerSec <= 0 {
+		t.Fatalf("expected positive URBs/sec, got %d", s2.URBsPerSec)
+	}
+
+	// Simulate kernel cable EMI (-71 / -EPROTO) error line from /dev/kmsg.
+	mon.IngestKernelLine("3,412,98234123,-;usb 2-1: cannot submit urb 0, error -71: protocol error", true)
+	s3 := mon.Sample(1, true)
+	if s3.CableErrors != 1 || s3.Status != "err_cable_emi" {
+		t.Fatalf("expected err_cable_emi after -71 kmsg, got %+v", s3)
+	}
+
+	// Simulate VBUS over-current -> takes highest severity.
+	mon.IngestKernelLine("3,413,98240000,-;usb usb2-port1: over-current condition", true)
+	s4 := mon.Sample(1, true)
+	if s4.PowerDrops != 1 || s4.Status != "err_power_vbus" {
+		t.Fatalf("expected err_power_vbus after over-current, got %+v", s4)
+	}
+
+	mon.Reset()
+	s5 := mon.Sample(1, false)
+	if s5.Status != "healthy" || s5.CableErrors != 0 || s5.PowerDrops != 0 {
+		t.Fatalf("expected healthy after Reset(), got %+v", s5)
 	}
 }

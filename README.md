@@ -29,7 +29,14 @@
 - **Purist RT Auto-Pinning & Kernel/USB Determinism Microscope**
   - Dedicated ALSA DMA writer thread automatically pinned (`runtime.LockOSThread` + `sched_setaffinity`) to the isolated last CPU core (`Core #3` on 4-core NanoPi NEO3) at **`SCHED_FIFO` priority 80**.
   - Automatic startup IRQ isolation (`/proc/irq/*/smp_affinity`): Ethernet IRQs → Core 0, USB controller IRQs → Core `N-2`, audio core governor → `performance`.
-  - Real-time **Latency Scope** measuring period wakeup/write jitter (`p50 / p95 / p99 / max µs`), voluntary/involuntary context switches, SoC temperature & CPU frequency, NIC RX errors, and automatic **XRUN root-cause attribution** (`network_stall` / `cpu_sched_spike` / `usb_alsa_stall`).
+  - Real-time **Latency Scope** measuring period wakeup/write jitter (`p50 / p95 / p99 / max µs`), voluntary/involuntary context switches, SoC temperature & CPU frequency, NIC RX errors, and automatic **XRUN root-cause attribution** (`network_stall` / `cpu_sched_spike` / `usb_cable_emi` / `usb_power_droop` / `xhci_iso_drop` / `usb_alsa_stall`).
+
+- **Purist Zero-Bloat Hardware Guard & Read-Only Appliance Suite**
+  - **Dark-Hardware Gate (`H2`):** On `ALSA RUNNING`, automatically blanks onboard GPIO LEDs and kernel `ledtrig-heartbeat`/`mmc0` softirq timers (`/sys/class/leds/*`), locks USB DAC and parent xHCI root-hub runtime PM (`power/control → on`), and defers VM dirty page writeback (`vm.dirty_writeback_centisecs → 60000`), restoring defaults cleanly on idle or shutdown.
+  - **Zero-Disk-Write & Read-Only RootFS Appliance (`H3`):** Byte-deduplicated state store, optional strict `RAM-Only` lock (`0` runtime flash writes), automatic sub-10 ms `MS_REMOUNT rw → fsync → sync → MS_REMOUNT ro` commits on Read-Only RootFS, plus bundled `/usr/local/sbin/sdm-ro-appliance` helper (`status | enable-ro | disable-ro`).
+  - **Universal DAC PLL Clock-Hold (`H4`):** Configurable warm ALSA sink keeper (`Off / 3s / 5s / 10s`, default `5s`) feeding zero-DC digital silence (`0x69` Native DSD, alternating `0x05696900`/`0xFA696900` DoP, `0x00` PCM) across track boundaries and pauses for UPnP, Music Assistant (`SlimProto`), and `SDM-Link` (`0 ms` warm handoff without XMOS relay clicks), paired with In-Band `"SDMR"` / `"SDMH"` multi-rate session switching.
+  - **Headless Go GC Freeze & Pre-Pinned Arenas (`H6`):** Pre-allocated `2 × 256 KB` ALSA DMA transfer buffers and reusable 64-slot UDP reorder ring (`0` hot-path heap allocations), combined with automatic `SetGCPercent(-1)` + `64 MiB` soft memory ceiling during headless playback (`0` Stop-The-World GC pauses, monitored lock-free via `runtime/metrics`).
+  - **Hardware USB URB & Isochronous Health Watchdog (`H8`):** Live sysfs `urbnum` (`URBs/s` & xHCI URB stall detector), link speed guard (`480M High-Speed` vs degraded `12M Full-Speed` cable warning), UAC2 `stream0` async feedback endpoint telemetry (`125 us · ASYNC 0x81`), and non-blocking `/dev/kmsg` fault classifier (`-EPROTO`/`-EILSEQ` cable EMI, xHCI iso drops, 5V VBUS over-current/under-voltage).
 
 - **64-Bit DAC Testbench & Automated Rate Sweep**
   - Built-in pure-Go 64-bit signal generator feeding ALSA directly: **Sine** (`20–96000 Hz`), **24-bit AES/Dunn J-Test**, **32-Tone Multitone**, **Pink / White Noise**, channel/phase checks (`Stereo / Left / Right / Invert`), **Native DSD Silence (`0x69`)** and **Native DSD PDM Tone** (DSD64–DSD512).
@@ -100,14 +107,14 @@ make run-dev
 
 ```bash
 # Cross-compile static ARM64 binary (CGO_ENABLED=0) & build .deb via nfpm
-make deb VERSION=0.6.0
-# Output: dist/sdm-ctl_0.6.0_arm64.deb
+make deb VERSION=0.7.0
+# Output: dist/sdm-ctl_0.7.0_arm64.deb
 ```
 
 Install on DietPi / Debian ARM64 (e.g. NanoPi NEO3, Raspberry Pi):
 
 ```bash
-apt install ./sdm-ctl_0.6.0_arm64.deb
+apt install ./sdm-ctl_0.7.0_arm64.deb
 ```
 
 > **Note:** If you previously installed `shairport-sync`, `nqptp`, or `avahi-daemon`, you can safely purge them so ports `5000` and `5353` are exclusively handled by `sdm-ctl`:
@@ -155,6 +162,10 @@ Build the native binary for your Mac/PC (`make build`) and stream pre-decoded lo
 | `--state-path` | `SDM_CTL_STATE_PATH` | `/etc/sdm-ctl/state.json` | Persisted user configuration file |
 | `--no-mdns` | — | `false` | Disable built-in mDNS responder |
 | `--no-slimproto` | — | `false` | Disable built-in SlimProto client |
+| `--zero-disk-write` | `SDM_CTL_ZERO_DISK_WRITE` | `false` | Hold runtime settings in RAM (`0` flash writes until `/appliance/commit`) |
+| `--clock-hold-sec` | — | `5` | Universal ALSA DAC PLL Clock-Hold duration in seconds (`0` = off) |
+| `--no-dark-gate` | — | `false` | Disable Dark-Hardware Gate peripheral suppression |
+| `--no-gc-freeze` | — | `false` | Disable headless Go GC Freeze during playback |
 
 ---
 
@@ -170,7 +181,8 @@ Build the native binary for your Mac/PC (`make build`) and stream pre-decoded lo
 - `POST /api/v1/hardware/rescan` / `/hardware/select` — USB DAC rescan & selection
 - `POST /api/v1/slimproto/server` — set & persist Music Assistant / LMS server address
 - `POST /api/v1/testbench/start` / `/stop` / `/sweep` — 64-bit signal generator & automated DAC rate sweep
-- `POST /api/v1/telemetry/xrun/reset` / `/scope/reset` — reset XRUN counter & RT Latency Scope stats
+- `POST /api/v1/appliance/config` / `/commit` / `/rootfs` — live Dark-Hardware Gate, GC Freeze, Clock-Hold, Zero-Disk-Write & RO-RootFS controls
+- `POST /api/v1/telemetry/xrun/reset` / `/scope/reset` — reset XRUN counter, RT Latency Scope & USB fault stats
 
 ---
 

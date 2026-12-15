@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/sdm-ctl/sdm-ctl/internal/control"
 	"github.com/sdm-ctl/sdm-ctl/internal/player"
 	"github.com/sdm-ctl/sdm-ctl/internal/upnp"
 )
@@ -295,5 +296,50 @@ func (s *Server) handleTestbenchSweep(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":  "ok",
 		"results": results,
+	})
+}
+
+func (s *Server) handleApplianceConfig(w http.ResponseWriter, r *http.Request) {
+	var patch control.ApplianceConfigPatch
+	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid JSON body: %w", err))
+		return
+	}
+	if err := s.svc.SetApplianceConfig(patch); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleApplianceCommit(w http.ResponseWriter, _ *http.Request) {
+	if err := s.svc.CommitStateToFlash(); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "committed"})
+}
+
+type rootFSRequest struct {
+	ReadOnly bool `json:"read_only"`
+}
+
+func (s *Server) handleApplianceRootFS(w http.ResponseWriter, r *http.Request) {
+	var req rootFSRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid JSON body: %w", err))
+		return
+	}
+	if err := s.svc.SetRootReadOnly(req.ReadOnly); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	mode := "rw"
+	if req.ReadOnly {
+		mode = "ro"
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status": "ok",
+		"mode":   mode,
 	})
 }

@@ -24,6 +24,12 @@ type Config struct {
 	DisableSlimProto  bool
 	StopLocal         bool
 
+	// Purist Hardware & Appliance defaults (H2, H3, H4, H6).
+	ZeroDiskWrite    bool // H3: hold runtime config mutations in RAM with 0 flash writes
+	DisableDarkGate  bool // H2: disable Dark-Hardware Gate (LED/USB-PM/writeback suppression)
+	DisableGCFreeze  bool // H6: disable headless Go GC Freeze during playback
+	DefaultClockHold int  // H4: universal ALSA DAC Clock-Hold duration in seconds (default 5)
+
 	// Built-in SDM-Link CLI sender & RFC compliance verifier flags.
 	SendSDMLink   string // target host:port or "auto" (e.g. "192.168.1.50:49153")
 	VerifySDMLink string // run 7-stage RFC protocol compliance suite against host:port or "auto" and exit
@@ -52,6 +58,8 @@ func DefaultConfig() Config {
 		TelemetryInterval: 250 * time.Millisecond,
 		DefaultDSDMode:    envOrDefault("SDM_CTL_DSD_MODE", "native"),
 		DryRun:            os.Getenv("SDM_CTL_DRY_RUN") == "1" || os.Getenv("SDM_CTL_DRY_RUN") == "true",
+		ZeroDiskWrite:     os.Getenv("SDM_CTL_ZERO_DISK_WRITE") == "1" || os.Getenv("SDM_CTL_ZERO_DISK_WRITE") == "true",
+		DefaultClockHold:  5,
 		SDMCRC:            true,
 		SDMUDP:            true,
 		SDMPrecision:      true,
@@ -80,6 +88,10 @@ func ParseFlags(args []string) (Config, error) {
 	fs.BoolVar(&cfg.DisableMDNS, "no-mdns", false, "Disable built-in mDNS/Bonjour responder")
 	fs.BoolVar(&cfg.DisableSlimProto, "no-slimproto", false, "Disable built-in Music Assistant / SlimProto client")
 	fs.BoolVar(&cfg.StopLocal, "stop-local", false, "Send stop signal to local sdm-ctl daemon and exit")
+	fs.BoolVar(&cfg.ZeroDiskWrite, "zero-disk-write", cfg.ZeroDiskWrite, "RAM-only runtime mode: perform 0 flash writes unless explicitly committed")
+	fs.BoolVar(&cfg.DisableDarkGate, "no-dark-gate", false, "Disable Dark-Hardware Gate (board LED blanking, USB PM lock, writeback deferral)")
+	fs.BoolVar(&cfg.DisableGCFreeze, "no-gc-freeze", false, "Disable headless Go GC Freeze during active audio streaming")
+	fs.IntVar(&cfg.DefaultClockHold, "clock-hold-sec", cfg.DefaultClockHold, "Universal ALSA DAC PLL Clock-Hold window in seconds (0=off)")
 
 	fs.StringVar(&cfg.SendSDMLink, "send-sdm-link", "", "Sender mode: stream file/stdin over SDM-Link to host:port (or 'auto') and exit")
 	fs.StringVar(&cfg.VerifySDMLink, "verify-sdm-link", "", "Compliance mode: run 7-stage SDM-Link v1 RFC conformance audit against host:port (or 'auto') and exit")

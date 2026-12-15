@@ -45,14 +45,42 @@ type udpReorderRing struct {
 }
 
 func newUDPReorderRing(isDSD bool, defaultChunkBytes int) *udpReorderRing {
+	r := &udpReorderRing{
+		notifyCh: make(chan struct{}, 1),
+	}
+	r.Reset(isDSD, defaultChunkBytes)
+	return r
+}
+
+// Reset reinitializes the pre-allocated 64-slot reorder ring in-place with zero heap allocations (H6).
+func (r *udpReorderRing) Reset(isDSD bool, defaultChunkBytes int) {
 	if defaultChunkBytes <= 0 || defaultChunkBytes > MaxUDPPayload {
 		defaultChunkBytes = DefaultUDPPayload
 	}
-	return &udpReorderRing{
-		isDSD:       isDSD,
-		lastPktSize: defaultChunkBytes,
-		notifyCh:    make(chan struct{}, 1),
+	r.mu.Lock()
+	for i := range r.slots {
+		r.slots[i].valid = false
+		r.slots[i].seq = 0
+		r.slots[i].len = 0
 	}
+	r.hasInit = false
+	r.started = false
+	r.eosSeen = false
+	r.eosSeq = 0
+	r.nextSeq = 0
+	r.maxSeq = 0
+	r.buffered = 0
+	r.lastPktSize = defaultChunkBytes
+	r.isDSD = isDSD
+	r.lastNackSeq = 0
+	r.lastNackAt = time.Time{}
+	r.retransmitted = 0
+	r.substituted = 0
+	select {
+	case <-r.notifyCh:
+	default:
+	}
+	r.mu.Unlock()
 }
 
 // Push inserts an incoming UDP datagram into the reorder ring in O(1) with zero heap allocations.

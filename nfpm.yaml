@@ -23,5 +23,10 @@ contents:
     file_info:
       mode: 0644
 
+  - src: ./packaging/scripts/sdm-ro-appliance.sh
+    dst: /usr/local/sbin/sdm-ro-appliance
+    file_info:
+      mode: 0755
+
 scripts:
   postinstall: ./packaging/scripts/postinst.sh

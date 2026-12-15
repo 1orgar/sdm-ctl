@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sdm-ctl/sdm-ctl/internal/airplay"
@@ -61,6 +62,24 @@ type SystemStatus struct {
 	UPnPRenderer    string                  `json:"upnp_renderer"`
 	ALSA            alsa.Telemetry          `json:"alsa"`
 	Determinism     rt.ScopeSnapshot        `json:"determinism"`
+	USBHealth       rt.USBHealthSnapshot    `json:"usb_health"`
+	Appliance       ApplianceStatus         `json:"appliance"`
+}
+
+// ApplianceStatus groups Purist Zero-Bloat Hardware & Determinism Appliance states (H2, H3, H4, H6).
+type ApplianceStatus struct {
+	DarkGate     rt.DarkGateStatus    `json:"dark_gate"`
+	GCFreeze     rt.GCFreezeStatus    `json:"gc_freeze"`
+	Storage      config.StorageStatus `json:"storage"`
+	ClockHoldSec int                  `json:"clock_hold_sec"`
+}
+
+// ApplianceConfigPatch describes optional live updates to Purist Appliance controls.
+type ApplianceConfigPatch struct {
+	DarkGate      *bool `json:"dark_gate,omitempty"`
+	ZeroDiskWrite *bool `json:"zero_disk_write,omitempty"`
+	GCFreeze      *bool `json:"gc_freeze,omitempty"`
+	ClockHoldSec  *int  `json:"clock_hold_sec,omitempty"`
 }
 
 // Service coordinates hardware detection, direct ALSA playback, hot-plug handling,
@@ -74,6 +93,11 @@ type Service struct {
 	stateStore *config.StateStore
 	player     *player.Player
 	scope      *rt.DeterminismScope
+	darkGate   *rt.DarkGate
+	gcFreeze   *rt.GCFreezeController
+	usbHealth  *rt.USBHealthMonitor
+
+	hwStreaming atomic.Bool
 
 	upnpStatusFn      func() string
 	airplayStatusFn   func() string
@@ -98,9 +122,12 @@ type Service struct {
 	bufferPreset   string
 	ioMode         string
 	bitPerfectLock bool
-	friendlyName   string
-	lmsServer      string
-	lastSeenXRuns  uint64
+	friendlyName    string
+	lmsServer       string
+	darkGateEnabled bool
+	gcFreezeEnabled bool
+	clockHoldSec    int
+	lastSeenXRuns   uint64
 
 	subMu       sync.Mutex
 	subscribers map[chan SystemStatus]struct{}
@@ -123,6 +150,13 @@ func NewService(
 	bitPerfectLock := true
 	friendlyName := cfg.FriendlyName
 	lmsServer := cfg.LMSServer
+	darkGateEnabled := !cfg.DisableDarkGate
+	gcFreezeEnabled := !cfg.DisableGCFreeze
+	zeroDiskWrite := cfg.ZeroDiskWrite
+	clockHoldSec := cfg.DefaultClockHold
+	if clockHoldSec < 0 {
+		clockHoldSec = 0
+	}
 	var preferredDAC string
 
 	if stateStore != nil {
@@ -153,7 +187,20 @@ func NewService(
 			if lmsServer == "" && saved.LMSServer != "" {
 				lmsServer = saved.LMSServer
 			}
+			if saved.DarkGate != nil && !cfg.DisableDarkGate {
+				darkGateEnabled = *saved.DarkGate
+			}
+			if saved.GCFreeze != nil && !cfg.DisableGCFreeze {
+				gcFreezeEnabled = *saved.GCFreeze
+			}
+			if saved.ZeroDiskWrite != nil && !cfg.ZeroDiskWrite {
+				zeroDiskWrite = *saved.ZeroDiskWrite
+			}
+			if saved.ClockHoldSec != nil && *saved.ClockHoldSec >= 0 && *saved.ClockHoldSec <= 60 {
+				clockHoldSec = *saved.ClockHoldSec
+			}
 		}
+		stateStore.SetZeroDiskWrite(zeroDiskWrite)
 	}
 
 	if initialMode != DSDModeNative && initialMode != DSDModeDoP {
@@ -161,28 +208,46 @@ func NewService(
 	}
 
 	scope := rt.NewDeterminismScope()
-	if pl != nil {
-		pl.SetScope(scope)
+	darkGate := rt.NewDarkGate(darkGateEnabled, cfg.DryRun, logger)
+	gcFreeze := rt.NewGCFreezeController(gcFreezeEnabled, logger)
+	usbHealth := rt.NewUSBHealthMonitor(cfg.ProcAsoundPath, cfg.DryRun)
+
+	svc := &Service{
+		cfg:             cfg,
+		logger:          logger,
+		detector:        detector,
+		alsaRead:        alsaRead,
+		stateStore:      stateStore,
+		player:          pl,
+		scope:           scope,
+		darkGate:        darkGate,
+		gcFreeze:        gcFreeze,
+		usbHealth:       usbHealth,
+		inputMode:       inputMode,
+		dsdMode:         initialMode,
+		bufferPreset:    bufferPreset,
+		ioMode:          ioMode,
+		bitPerfectLock:  bitPerfectLock,
+		preferredDACID:  preferredDAC,
+		friendlyName:    friendlyName,
+		lmsServer:       lmsServer,
+		darkGateEnabled: darkGateEnabled,
+		gcFreezeEnabled: gcFreezeEnabled,
+		clockHoldSec:    clockHoldSec,
+		subscribers:     make(map[chan SystemStatus]struct{}),
 	}
 
-	return &Service{
-		cfg:            cfg,
-		logger:         logger,
-		detector:       detector,
-		alsaRead:       alsaRead,
-		stateStore:     stateStore,
-		player:         pl,
-		scope:          scope,
-		inputMode:      inputMode,
-		dsdMode:        initialMode,
-		bufferPreset:   bufferPreset,
-		ioMode:         ioMode,
-		bitPerfectLock: bitPerfectLock,
-		preferredDACID: preferredDAC,
-		friendlyName:   friendlyName,
-		lmsServer:      lmsServer,
-		subscribers:    make(map[chan SystemStatus]struct{}),
+	if pl != nil {
+		pl.SetScope(scope)
+		pl.SetClockHold(time.Duration(clockHoldSec) * time.Second)
+		pl.SetPlaybackStateHook(func(active bool, cardIdx int) {
+			svc.hwStreaming.Store(active)
+			svc.darkGate.SetStreaming(active, cardIdx)
+			svc.gcFreeze.Update(active, svc.subscriberCount())
+		})
 	}
+
+	return svc
 }
 
 // Scope returns the kernel/USB determinism microscope tracker.
@@ -699,11 +764,9 @@ func (s *Service) StartSDMLinkStream(title, inputPath string, r io.Reader, alsaF
 	return s.player.PlayRawFrameStream(opts, SourceSDMLink, title, inputPath, r, alsaFmt, channels, alsaRate, isDSD, nil)
 }
 
-// StopSDMLinkStream stops ALSA playback if currently owned by SDM-Link.
+// StopSDMLinkStream stops ALSA playback if currently owned by SDM-Link while preserving warm DAC Clock-Hold.
 func (s *Service) StopSDMLinkStream() {
-	if s.player.Status().Source == SourceSDMLink {
-		s.player.Stop()
-	}
+	s.player.StopSourceKeepWarm(SourceSDMLink)
 }
 
 // SDMLinkBufferFillPermille reports current ALSA buffer fullness (0..1000) and XRUN status for symmetric sender pacing.
@@ -752,9 +815,73 @@ func (s *Service) RunDACSweep(ctx context.Context) ([]player.SweepResult, error)
 	return results, nil
 }
 
-// ResetScopeStats clears latency histogram and XRUN blame telemetry.
+// ResetScopeStats clears latency histogram, XRUN blame, and USB URB/kmsg error counters.
 func (s *Service) ResetScopeStats() {
 	s.scope.ResetStats()
+	if s.usbHealth != nil {
+		s.usbHealth.Reset()
+	}
+}
+
+// SetApplianceConfig updates Purist Hardware & Determinism Appliance settings live (H2, H3, H4, H6).
+func (s *Service) SetApplianceConfig(patch ApplianceConfigPatch) error {
+	if patch.ClockHoldSec != nil && (*patch.ClockHoldSec < 0 || *patch.ClockHoldSec > 60) {
+		return fmt.Errorf("invalid clock_hold_sec %d (want 0..60)", *patch.ClockHoldSec)
+	}
+
+	s.mu.Lock()
+	if patch.DarkGate != nil {
+		s.darkGateEnabled = *patch.DarkGate
+	}
+	if patch.GCFreeze != nil {
+		s.gcFreezeEnabled = *patch.GCFreeze
+	}
+	if patch.ClockHoldSec != nil {
+		s.clockHoldSec = *patch.ClockHoldSec
+	}
+	dg := s.darkGateEnabled
+	gcf := s.gcFreezeEnabled
+	holdSec := s.clockHoldSec
+	s.mu.Unlock()
+
+	if patch.DarkGate != nil && s.darkGate != nil {
+		s.darkGate.SetEnabled(dg)
+	}
+	if patch.GCFreeze != nil && s.gcFreeze != nil {
+		s.gcFreeze.SetEnabled(gcf)
+	}
+	if patch.ClockHoldSec != nil && s.player != nil {
+		s.player.SetClockHold(time.Duration(holdSec) * time.Second)
+	}
+	if patch.ZeroDiskWrite != nil && s.stateStore != nil {
+		s.stateStore.SetZeroDiskWrite(*patch.ZeroDiskWrite)
+	}
+
+	s.persistState()
+	return nil
+}
+
+// CommitStateToFlash explicitly commits current in-memory settings to flash storage,
+// executing a brief MS_REMOUNT rw -> fsync -> sync -> MS_REMOUNT ro transaction if RootFS is read-only.
+func (s *Service) CommitStateToFlash() error {
+	if s.stateStore == nil {
+		return nil
+	}
+	st := s.snapshotPersistedState()
+	return s.stateStore.CommitToFlash(&st)
+}
+
+// SetRootReadOnly remounts the appliance root filesystem as read-only (ro) or read-write (rw).
+func (s *Service) SetRootReadOnly(readOnly bool) error {
+	if s.stateStore == nil {
+		return errors.New("state store unavailable")
+	}
+	if readOnly {
+		// Commit any pending RAM changes right before locking RootFS read-only.
+		st := s.snapshotPersistedState()
+		_ = s.stateStore.CommitToFlash(&st)
+	}
+	return s.stateStore.SetRootReadOnly(readOnly)
 }
 
 // --- UAC2 Hardware Volume & Bit-Perfect Lock ---
@@ -824,12 +951,16 @@ func (s *Service) SetMute(muted bool) error {
 	return s.SetVolumeControl(nil, nil, &muted)
 }
 
-func (s *Service) persistState() {
-	if s.stateStore == nil {
-		return
+func (s *Service) snapshotPersistedState() config.PersistedState {
+	var zeroWrite bool
+	if s.stateStore != nil {
+		zeroWrite = s.stateStore.ZeroDiskWrite()
 	}
 	s.mu.RLock()
 	bp := s.bitPerfectLock
+	dg := s.darkGateEnabled
+	gcf := s.gcFreezeEnabled
+	hold := s.clockHoldSec
 	st := config.PersistedState{
 		DACID:          s.preferredDACID,
 		InputMode:      s.inputMode,
@@ -839,9 +970,20 @@ func (s *Service) persistState() {
 		BitPerfectLock: &bp,
 		FriendlyName:   s.friendlyName,
 		LMSServer:      s.lmsServer,
+		DarkGate:       &dg,
+		ZeroDiskWrite:  &zeroWrite,
+		GCFreeze:       &gcf,
+		ClockHoldSec:   &hold,
 	}
 	s.mu.RUnlock()
+	return st
+}
 
+func (s *Service) persistState() {
+	if s.stateStore == nil {
+		return
+	}
+	st := s.snapshotPersistedState()
 	if err := s.stateStore.Save(st); err != nil {
 		s.logger.Warn("failed to persist state", "err", err)
 	}
@@ -934,16 +1076,19 @@ func (s *Service) Release(_ context.Context) error {
 	return nil
 }
 
-// ResetXRun resets the ALSA XRUN counter and XRUN blame indicator.
+// ResetXRun resets the ALSA XRUN counter, XRUN blame indicator, and USB fault counters.
 func (s *Service) ResetXRun() {
 	s.alsaRead.ResetXRun()
 	s.mu.Lock()
 	s.lastSeenXRuns = 0
 	s.mu.Unlock()
 	s.scope.ResetStats()
+	if s.usbHealth != nil {
+		s.usbHealth.Reset()
+	}
 }
 
-// Status returns a complete snapshot of DAC, DSD mode, ALSA engine config, mixer, all transports, RT scope, and telemetry.
+// Status returns a complete snapshot of DAC, DSD mode, ALSA engine config, mixer, all transports, RT scope, USB health, and Purist Appliance state.
 func (s *Service) Status(_ context.Context) SystemStatus {
 	s.mu.RLock()
 	dac := s.dac
@@ -954,6 +1099,7 @@ func (s *Service) Status(_ context.Context) SystemStatus {
 	ioMode := s.ioMode
 	bitPerfectLock := s.bitPerfectLock
 	lmsServer := s.lmsServer
+	clockHoldSec := s.clockHoldSec
 	prevXRuns := s.lastSeenXRuns
 	s.mu.RUnlock()
 
@@ -962,8 +1108,10 @@ func (s *Service) Status(_ context.Context) SystemStatus {
 	var (
 		alsaTelemetry alsa.Telemetry
 		mixerInfo     alsa.MixerInfo
+		cardIdx       = -1
 	)
 	if dac != nil {
+		cardIdx = dac.Index
 		alsaTelemetry = s.alsaRead.Read(dac.Index)
 		mixerInfo = alsa.ProbeMixer(dac.Index)
 	} else {
@@ -971,11 +1119,17 @@ func (s *Service) Status(_ context.Context) SystemStatus {
 		mixerInfo = alsa.MixerInfo{Volume: 100}
 	}
 
+	alsaRunning := alsaTelemetry.State == "RUNNING"
+	var usbSnap rt.USBHealthSnapshot
+	if s.usbHealth != nil {
+		usbSnap = s.usbHealth.Sample(cardIdx, alsaRunning)
+	}
+
 	if alsaTelemetry.XRunCount > prevXRuns {
 		s.mu.Lock()
 		s.lastSeenXRuns = alsaTelemetry.XRunCount
 		s.mu.Unlock()
-		s.scope.AttributeXRUN()
+		s.scope.AttributeXRUNWithUSB(usbSnap)
 	}
 
 	airplayStatus := "stopped"
@@ -1006,6 +1160,21 @@ func (s *Service) Status(_ context.Context) SystemStatus {
 		upnpStatus = s.upnpStatusFn()
 	}
 
+	var (
+		dgStatus      rt.DarkGateStatus
+		gcfStatus     rt.GCFreezeStatus
+		storageStatus config.StorageStatus
+	)
+	if s.darkGate != nil {
+		dgStatus = s.darkGate.Status()
+	}
+	if s.gcFreeze != nil {
+		gcfStatus = s.gcFreeze.Status()
+	}
+	if s.stateStore != nil {
+		storageStatus = s.stateStore.Status()
+	}
+
 	activeSource := inferActiveSource(plStatus, alsaTelemetry)
 	inputPath, outputPath := buildUnifiedSignalPaths(activeSource, inputMode, plStatus, airplayMeta, sdmInfo, alsaTelemetry)
 
@@ -1032,7 +1201,20 @@ func (s *Service) Status(_ context.Context) SystemStatus {
 		UPnPRenderer:    upnpStatus,
 		ALSA:            alsaTelemetry,
 		Determinism:     s.scope.Snapshot(),
+		USBHealth:       usbSnap,
+		Appliance: ApplianceStatus{
+			DarkGate:     dgStatus,
+			GCFreeze:     gcfStatus,
+			Storage:      storageStatus,
+			ClockHoldSec: clockHoldSec,
+		},
 	}
+}
+
+func (s *Service) subscriberCount() int {
+	s.subMu.Lock()
+	defer s.subMu.Unlock()
+	return len(s.subscribers)
 }
 
 // Subscribe registers a telemetry stream subscriber.
@@ -1042,12 +1224,17 @@ func (s *Service) Subscribe() (<-chan SystemStatus, func()) {
 
 	s.subMu.Lock()
 	s.subscribers[ch] = struct{}{}
-	if len(s.subscribers) == 1 {
+	subCnt := len(s.subscribers)
+	if subCnt == 1 {
 		pollCtx, cancel := context.WithCancel(context.Background())
 		s.pollCancel = cancel
 		go s.runTelemetryLoop(pollCtx)
 	}
 	s.subMu.Unlock()
+
+	if s.gcFreeze != nil {
+		s.gcFreeze.Update(s.hwStreaming.Load(), subCnt)
+	}
 
 	unsubscribe := func() {
 		s.subMu.Lock()
@@ -1055,17 +1242,22 @@ func (s *Service) Subscribe() (<-chan SystemStatus, func()) {
 			delete(s.subscribers, ch)
 			close(ch)
 		}
-		if len(s.subscribers) == 0 && s.pollCancel != nil {
+		remCnt := len(s.subscribers)
+		if remCnt == 0 && s.pollCancel != nil {
 			s.pollCancel()
 			s.pollCancel = nil
 		}
 		s.subMu.Unlock()
+
+		if s.gcFreeze != nil {
+			s.gcFreeze.Update(s.hwStreaming.Load(), remCnt)
+		}
 	}
 
 	return ch, unsubscribe
 }
 
-// Shutdown closes all active SSE telemetry subscribers and stops the polling loop for instant HTTP shutdown.
+// Shutdown closes all active SSE telemetry subscribers, restores gated hardware LEDs/USB/writeback, and releases GC Freeze.
 func (s *Service) Shutdown() {
 	s.subMu.Lock()
 	if s.pollCancel != nil {
@@ -1077,6 +1269,16 @@ func (s *Service) Shutdown() {
 		close(ch)
 	}
 	s.subMu.Unlock()
+
+	if s.darkGate != nil {
+		s.darkGate.Shutdown()
+	}
+	if s.gcFreeze != nil {
+		s.gcFreeze.Shutdown()
+	}
+	if s.usbHealth != nil {
+		s.usbHealth.Close()
+	}
 }
 
 func (s *Service) runTelemetryLoop(ctx context.Context) {
@@ -1116,6 +1318,9 @@ func inferActiveSource(plStatus player.Status, alsaTel alsa.Telemetry) string {
 		default:
 			return SourceUPnP
 		}
+	}
+	if plStatus.ClockHold {
+		return SourceIdle
 	}
 	if alsaTel.State != "" && alsaTel.State != "CLOSED" {
 		return SourceUPnP
@@ -1206,6 +1411,9 @@ func buildUnifiedSignalPaths(
 			inPath = "SDM-Link Raw Transport (эксклюзивно)"
 		default:
 			inPath = "Авто · UPnP + Music Assistant + AirPlay + SDM-Link"
+		}
+		if pl.ClockHold {
+			return inPath, fmt.Sprintf("CLOCK-HOLD · %s (%d Hz · %.1fs PLL Lock)", pl.ClockHoldFormat, pl.ClockHoldRate, float64(pl.ClockHoldRemMs)/1000.0)
 		}
 		return inPath, "ALSA IDLE · нет сигнала"
 	}
