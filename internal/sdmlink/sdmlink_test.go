@@ -448,3 +448,28 @@ func TestSDMLinkClockHoldInjectsClicklessDSDSilence(t *testing.T) {
 		}
 	}
 }
+
+func TestRunComplianceSuiteAgainstReferenceServer(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	backend := &multiSegmentBackend{allDone: make(chan struct{}), wantCnt: 99}
+	srv := NewServer("127.0.0.1:0", backend, logger)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("server start failed: %v", err)
+	}
+
+	checks, err := RunComplianceSuite(ctx, "127.0.0.1:"+strconv.Itoa(srv.Port()))
+	if err != nil {
+		t.Fatalf("RunComplianceSuite error: %v", err)
+	}
+	if len(checks) != 7 {
+		t.Fatalf("expected 7 compliance checks, got %d", len(checks))
+	}
+	for _, c := range checks {
+		if !c.Passed {
+			t.Fatalf("compliance check %s (%s) FAILED: %s", c.ID, c.Name, c.Detail)
+		}
+	}
+}

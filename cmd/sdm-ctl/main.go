@@ -49,6 +49,32 @@ func main() {
 		os.Exit(0)
 	}
 
+	// Built-in SDM-Link v1 RFC Compliance Verifier CLI mode (silent 0x00 test vectors).
+	if cfg.VerifySDMLink != "" {
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		checks, verifyErr := sdmlink.RunComplianceSuite(ctx, cfg.VerifySDMLink)
+		failed := 0
+		for _, c := range checks {
+			mark := "PASS"
+			if !c.Passed {
+				mark = "FAIL"
+				failed++
+			}
+			fmt.Printf("[%s] %-18s %-44s (%5.1f ms)  %s\n", mark, c.ID, c.Name, c.Duration, c.Detail)
+		}
+		if verifyErr != nil {
+			logger.Error("SDM-Link compliance suite error", "err", verifyErr)
+			os.Exit(1)
+		}
+		if failed > 0 {
+			fmt.Printf("RESULT: FAILED (%d / %d checks failed)\n", failed, len(checks))
+			os.Exit(1)
+		}
+		fmt.Printf("RESULT: ALL %d / %d SDM-LINK v1 RFC COMPLIANCE CHECKS PASSED\n", len(checks), len(checks))
+		os.Exit(0)
+	}
+
 	// Built-in SDM-Link sender CLI mode: stream file/stdin symmetrically to a remote sdm-ctl endpoint.
 	if cfg.SendSDMLink != "" {
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

@@ -24,8 +24,9 @@ type Config struct {
 	DisableSlimProto  bool
 	StopLocal         bool
 
-	// Built-in SDM-Link CLI sender flags (for streaming from Mac/PC to remote sdm-ctl endpoint).
-	SendSDMLink string // target host:port (e.g. "192.168.1.50:49153")
+	// Built-in SDM-Link CLI sender & RFC compliance verifier flags.
+	SendSDMLink   string // target host:port or "auto" (e.g. "192.168.1.50:49153")
+	VerifySDMLink string // run 7-stage RFC protocol compliance suite against host:port or "auto" and exit
 	SDMSource   string // file path or "-" for raw stdin
 	SDMFormat   string // raw stdin format: "s32_le", "s16_le", "dsd_u32_be", "dsd_u32_le"
 	SDMRate      int    // raw stdin ALSA frame rate (e.g. 705600 for DSD512)
@@ -80,7 +81,8 @@ func ParseFlags(args []string) (Config, error) {
 	fs.BoolVar(&cfg.DisableSlimProto, "no-slimproto", false, "Disable built-in Music Assistant / SlimProto client")
 	fs.BoolVar(&cfg.StopLocal, "stop-local", false, "Send stop signal to local sdm-ctl daemon and exit")
 
-	fs.StringVar(&cfg.SendSDMLink, "send-sdm-link", "", "Sender mode: stream file/stdin over SDM-Link to host:port and exit")
+	fs.StringVar(&cfg.SendSDMLink, "send-sdm-link", "", "Sender mode: stream file/stdin over SDM-Link to host:port (or 'auto') and exit")
+	fs.StringVar(&cfg.VerifySDMLink, "verify-sdm-link", "", "Compliance mode: run 7-stage SDM-Link v1 RFC conformance audit against host:port (or 'auto') and exit")
 	fs.StringVar(&cfg.SDMSource, "sdm-source", "-", "Source file path (DFF/DSF/FLAC/WAV/AIFF) or '-' for raw stdin in --send-sdm-link mode")
 	fs.StringVar(&cfg.SDMFormat, "sdm-format", "s32_le", "Raw stdin format in --send-sdm-link mode (s16_le|s24_3le|s32_le|dsd_u32_be|dsd_u32_le)")
 	fs.IntVar(&cfg.SDMRate, "sdm-rate", 0, "Raw stdin ALSA frame rate in --send-sdm-link mode (e.g. 705600 for DSD512)")

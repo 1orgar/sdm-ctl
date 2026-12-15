@@ -122,6 +122,9 @@ apt install ./sdm-ctl_0.6.0_arm64.deb
 Build the native binary for your Mac/PC (`make build`) and stream pre-decoded lossless audio or raw DSD modulator output symmetrically to your `sdm-ctl` endpoint:
 
 ```bash
+# Run 7-stage SDM-Link v1 RFC conformance audit against an endpoint (uses silent 0x00 test frames):
+./dist/sdm-ctl --verify-sdm-link auto
+
 # Stream multiple tracks seamlessly in a single session (In-Band "SDMR" true gapless + multi-rate switching):
 ./dist/sdm-ctl --send-sdm-link auto --sdm-source "track1.dff,track2.dff,track3.flac"
 
@@ -168,6 +171,15 @@ Build the native binary for your Mac/PC (`make build`) and stream pre-decoded lo
 - `POST /api/v1/slimproto/server` — set & persist Music Assistant / LMS server address
 - `POST /api/v1/testbench/start` / `/stop` / `/sweep` — 64-bit signal generator & automated DAC rate sweep
 - `POST /api/v1/telemetry/xrun/reset` / `/scope/reset` — reset XRUN counter & RT Latency Scope stats
+
+---
+
+## Specification & Standardization (`SDM Lab`)
+
+- **Developer Wire Spec & Reference Clients (C/C++20, Rust, Python 3):** [docs/SDM-LINK-SPEC.md](docs/SDM-LINK-SPEC.md)
+- **IETF Internet-Draft (`kramdown-rfc` v3 / RFC 7991):** [docs/draft-sholokhov-sdmlink-00.md](docs/draft-sholokhov-sdmlink-00.md)
+- **IANA RFC 6335 & IETF Submission Guide:** [docs/STANDARDIZATION.md](docs/STANDARDIZATION.md)
+- **Royalty-Free Patent Non-Assertion Pledge (OWFa 1.0):** [docs/SPEC-LICENSE-OWFa-1.0.md](docs/SPEC-LICENSE-OWFa-1.0.md)
 
 ---
 

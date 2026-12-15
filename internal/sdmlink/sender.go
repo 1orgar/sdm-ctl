@@ -20,8 +20,9 @@ import (
 )
 
 const (
-	senderHistorySlots = 256
-	txTimeLeadNs       = 300_000 // 300 µs hardware ETF launch lead time ahead of CLOCK_TAI/MONOTONIC
+	senderHistorySlots     = 256
+	txTimeLeadNs           = 300_000 // 300 µs hardware ETF launch lead time ahead of CLOCK_TAI/MONOTONIC
+	udpCircuitBreakerLimit = 3 * time.Second
 )
 
 type sentUDPSlot struct {
@@ -340,13 +341,16 @@ func sendSegmentUDPIso(
 	}
 
 	var (
-		histMu     sync.Mutex
-		history    [senderHistorySlots]sentUDPSlot
-		fillAtomic atomic.Uint32
-		xrunAtomic atomic.Bool
-		stopCtrl   atomic.Bool
+		histMu           sync.Mutex
+		history          [senderHistorySlots]sentUDPSlot
+		fillAtomic       atomic.Uint32
+		xrunAtomic       atomic.Bool
+		lastCtrlBeaconNs atomic.Int64
+		ctrlBroken       atomic.Bool
+		stopCtrl         atomic.Bool
 	)
 	fillAtomic.Store(650)
+	lastCtrlBeaconNs.Store(time.Now().UnixNano())
 
 	ctrlDone := make(chan struct{})
 	go func() {
@@ -361,8 +365,12 @@ func sendSegmentUDPIso(
 				if errors.As(readErr, &ne) && ne.Timeout() {
 					continue
 				}
+				if !stopCtrl.Load() {
+					ctrlBroken.Store(true)
+				}
 				return
 			}
+			lastCtrlBeaconNs.Store(time.Now().UnixNano())
 			if ack.StatusFlags&AckNACK != 0 {
 				startSeq := ack.AckSeq
 				count := uint32(ack.BufferFillPermille)
@@ -436,6 +444,13 @@ func sendSegmentUDPIso(
 		}
 
 		if nBytes > 0 {
+			// RFC 8085 Section 3.1.10 UDP Circuit Breaker: abort immediately if TCP control died
+			// or SACK beacons ceased arriving for > 3 seconds.
+			if ctrlBroken.Load() || (!opts.DisablePace && time.Since(time.Unix(0, lastCtrlBeaconNs.Load())) > udpCircuitBreakerLimit) {
+				stopCtrlReader()
+				return seq, errors.New("SDM-Link UDP circuit breaker tripped: control channel or SACK beacon lost (RFC 8085)")
+			}
+
 			seq++
 			histMu.Lock()
 			slot := &history[seq%senderHistorySlots]
