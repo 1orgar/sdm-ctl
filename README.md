@@ -1,0 +1,173 @@
+# sdm-ctl
+
+> **Zero-daemon, zero-dependency, single-binary (`CGO_ENABLED=0`) bit-perfect audio transport & SDM testbench for ARM64 Linux SBCs.**
+> *Powered by AMR*
+
+`sdm-ctl` replaces an entire stack of heavy Linux audio daemons (`mpd`, `upmpdcli`, `shairport-sync`, `nqptp`, `avahi-daemon`, `squeezelite`) with a **single ~8 MB static Go binary (~3.7 MB RSS at runtime)** talking directly to Linux ALSA hardware via raw kernel ioctls and zero-copy `MMAP_INTERLEAVED` DMA rings.
+
+---
+
+## Key Features
+
+- **Direct Linux ALSA Hardware Engine (`CGO_ENABLED=0`, zero `libasound`)**
+  - Direct `/dev/snd/pcmC<N>D0p` kernel ioctls (`RW_INTERLEAVED` & zero-copy `MMAP_INTERLEAVED` with automatic fallback).
+  - **Native DSD up to DSD512** (`DSD_U32_BE` / `DSD_U32_LE`), **DoP up to DSD256** (`S32_LE` `0x05`/`0xFA`), and **automatic real-time `DoP → Native DSD` unpacking** when a Native-DSD DAC is connected.
+  - Pure-Go lossless decoders: **FLAC**, **WAV**, **AIFF / AIFC**, **RAW LPCM (`audio/L16`, `audio/L24`)**, **DSDIFF (`.dff`)**, **DSF (`.dsf`)**, true **gapless** playback, HTTP Range & FLAC seek, and hot-reload on DSD mode / buffer preset changes.
+  - 3 ALSA buffer presets: `SDM` (~40 ms), `Balanced` (~200 ms), `Wi-Fi Safe` (~500 ms).
+  - Direct `/dev/snd/controlC<N>` **UAC2 hardware mixer** + **Bit-Perfect Lock (100%)**.
+  - Automatic USB DAC detection, prioritization, and Linux `NETLINK_KOBJECT_UEVENT` **USB hot-plug** recovery.
+
+- **4 Built-In Network Transports with Instant In-Process Arbitration**
+  1. **UPnP / DLNA MediaRenderer (`DMR-1.50`)** — SSDP (`IP_MULTICAST_TTL=4`, VLAN-relay friendly), SOAP `AVTransport` / `RenderingControl` / `ConnectionManager`, GENA events; verified with Home Assistant `dlna_dmr`, Audirvana, BubbleUPnP, mconnect.
+  2. **Music Assistant / Lyrion (LMS) Native SlimProto Client** — full pure-Go Squeezelite (`HELO` with `MaxSampleRate` & `CanDSD=1`, `strm`, `RESP`, `STAT`, `audg`), automatic UDP `:3483` discovery + persistent manual server IP override in Web UI for routed VLANs.
+  3. **AirPlay 1 (RAOP)** — pure-Go RTSP/1.0 + 3-socket UDP RTP (reorder jitter buffer, retransmit, NTP timing), RSA-2048 challenge/key decryption, AES-128-CBC, pure-Go ALAC & L16 decoding, DMAP (`Artist — Title`) metadata.
+  4. **`SDM-Link v1` (NAA / Diretta-Style Raw Transport)** — lightweight binary TCP protocol (`:49153`) for streaming pre-decoded raw PCM (`S16_LE`/`S24_3LE`/`S32_LE`) or raw Native DSD (`DSD_U32_BE`/`LE` up to DSD512+) with optional CRC32 and `SACK` buffer-fill backpressure for symmetric pacing. Includes built-in CLI sender (`--send-sdm-link`).
+
+- **Built-In Pure-Go mDNS / Bonjour**
+  - Publishes `_http._tcp` (`sdm-ctl.local:8080`), `_raop._tcp` (`<MAC>@<FriendlyName>:5000`), and `_sdmlink._tcp` (`:49153`) with zero `avahi-daemon` / `dbus`.
+
+- **Purist RT Auto-Pinning & Kernel/USB Determinism Microscope**
+  - Dedicated ALSA DMA writer thread automatically pinned (`runtime.LockOSThread` + `sched_setaffinity`) to the isolated last CPU core (`Core #3` on 4-core NanoPi NEO3) at **`SCHED_FIFO` priority 80**.
+  - Automatic startup IRQ isolation (`/proc/irq/*/smp_affinity`): Ethernet IRQs → Core 0, USB controller IRQs → Core `N-2`, audio core governor → `performance`.
+  - Real-time **Latency Scope** measuring period wakeup/write jitter (`p50 / p95 / p99 / max µs`), voluntary/involuntary context switches, SoC temperature & CPU frequency, NIC RX errors, and automatic **XRUN root-cause attribution** (`network_stall` / `cpu_sched_spike` / `usb_alsa_stall`).
+
+- **64-Bit DAC Testbench & Automated Rate Sweep**
+  - Built-in pure-Go 64-bit signal generator feeding ALSA directly: **Sine** (`20–96000 Hz`), **24-bit AES/Dunn J-Test**, **32-Tone Multitone**, **Pink / White Noise**, channel/phase checks (`Stereo / Left / Right / Invert`), **Native DSD Silence (`0x69`)** and **Native DSD PDM Tone** (DSD64–DSD512).
+  - **Auto Rate Sweep**: automatically probes every DAC-supported PCM (`44.1 → 768 kHz`) and Native DSD (`DSD64 → DSD512`) rate and reports ALSA lock latency in ms.
+
+- **Embedded Soft Studio OLED Web UI (Zero-CDN)**
+  - Embedded via `//go:embed`, live 250 ms SSE telemetry, real-time Canvas2D charts (ALSA Buffer %, Buffer Jitter `Δ Frames`, DMA Latency Scope `µs`), explicit `INPUT ──▶ OUTPUT` path strip, DAC selector, Input lock, and Testbench controls.
+
+---
+
+## Network Ports
+
+| Port | Proto | Service |
+| :--- | :---: | :--- |
+| `8080` | TCP | Embedded OLED Web UI, REST API (`/api/v1/*`), SSE Telemetry |
+| `49152` | TCP | Built-in UPnP / DLNA MediaRenderer (`description.xml`, SOAP, GENA) |
+| `1900` | UDP | UPnP SSDP multicast discovery (`239.255.255.250`) |
+| `5000` | TCP | Built-in AirPlay 1 (RAOP) RTSP control (+ dynamic UDP audio/control/timing) |
+| `49153` | TCP | Built-in `SDM-Link v1` raw PCM/DSD transport sink |
+| `3483` | UDP/TCP | Outbound Music Assistant / LMS SlimProto discovery & session |
+| `5353` | UDP | Built-in pure-Go mDNS responder (`_http._tcp`, `_raop._tcp`, `_sdmlink._tcp`) |
+
+---
+
+## Architecture
+
+```text
+cmd/sdm-ctl/               # Entrypoint, CLI flags, SDM-Link sender mode, graceful shutdown
+internal/
+  airplay/                 # Pure-Go AirPlay 1 (RAOP): RSA/AES crypto, RTP reorder/ALAC, RTSP server
+  alsa/                    # USB DAC scanner (/proc/asound), telemetry reader, Netlink hot-plug, UAC2 mixer ioctls
+  api/                     # REST API (/api/v1/*) & 250ms SSE telemetry stream
+  config/                  # CLI/env config and atomic JSON state persistence (/etc/sdm-ctl/state.json)
+  control/                 # Central control plane, 5-source arbitration, hot-reload, pub/sub
+  mdns/                    # Pure-Go mDNS/Bonjour publisher (zero avahi-daemon)
+  player/                  # Direct Linux ALSA ioctl/MMAP engine, pure-Go decoders, gapless, 64-bit DAC Testbench
+  rt/                      # Automatic SCHED_FIFO + CPU/IRQ affinity pinning & Determinism Latency Scope
+  sdmlink/                 # SDM-Link v1 binary raw PCM/DSD transport server & symmetric-paced CLI sender
+  slimproto/               # Native Music Assistant / Lyrion (LMS) SlimProto client
+  upnp/                    # Built-in UPnP/DLNA DMR-1.50 (SSDP, XML descriptors, SOAP, GENA)
+  web/                     # Embedded zero-CDN Soft Studio OLED SPA (//go:embed static/*)
+packaging/
+  scripts/postinst.sh      # Debian post-install systemd enable/restart script
+  systemd/sdm-ctl.service  # systemd service unit (LimitRTPRIO=95, LimitMEMLOCK=infinity)
+nfpm.yaml                  # Zero-dependency ARM64 .deb package definition
+Makefile                   # Build, test, cross-compile, and package targets
+```
+
+---
+
+## Quick Start & Build
+
+### Local Development (macOS / Linux)
+
+```bash
+# Run full unit test suite
+make test
+
+# Run static vet (host + Linux ARM64)
+go vet ./... && GOOS=linux GOARCH=arm64 go vet ./...
+
+# Launch Web UI & API locally in dry-run mode (no /proc/asound required)
+make run-dev
+# Open http://localhost:8080
+```
+
+### Build ARM64 `.deb` Package (Zero Dependencies)
+
+```bash
+# Cross-compile static ARM64 binary (CGO_ENABLED=0) & build .deb via nfpm
+make deb VERSION=0.6.0
+# Output: dist/sdm-ctl_0.6.0_arm64.deb
+```
+
+Install on DietPi / Debian ARM64 (e.g. NanoPi NEO3, Raspberry Pi):
+
+```bash
+apt install ./sdm-ctl_0.6.0_arm64.deb
+```
+
+> **Note:** If you previously installed `shairport-sync`, `nqptp`, or `avahi-daemon`, you can safely purge them so ports `5000` and `5353` are exclusively handled by `sdm-ctl`:
+> ```bash
+> apt purge -y shairport-sync shairport-sync-airplay2 avahi-daemon && apt autoremove --purge -y
+> ```
+
+---
+
+## Using `SDM-Link v1` Sender
+
+Build the native binary for your Mac/PC (`make build`) and stream pre-decoded lossless audio or raw DSD modulator output symmetrically to your `sdm-ctl` endpoint:
+
+```bash
+# Decode FLAC / WAV / AIFF / DFF / DSF on host Mac/PC and stream raw frames symmetrically:
+./dist/sdm-ctl --send-sdm-link 192.168.1.50:49153 --sdm-source /path/to/album/track.dff
+
+# Pipe raw DSD512 directly from a custom SDM modulator via stdin:
+./my-sdm-modulator | ./dist/sdm-ctl \
+  --send-sdm-link 192.168.1.50:49153 \
+  --sdm-source - \
+  --sdm-format dsd_u32_be \
+  --sdm-rate 705600
+```
+
+---
+
+## Configuration (Flags & Environment Variables)
+
+| Flag | Environment Variable | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--listen` | `SDM_CTL_LISTEN` | `:8080` | Web UI & REST API listen address |
+| `--upnp-listen` | `SDM_CTL_UPNP_LISTEN` | `:49152` | Built-in UPnP DMR HTTP address |
+| `--airplay-listen` | `SDM_CTL_AIRPLAY_LISTEN` | `:5000` | Built-in AirPlay 1 (RAOP) RTSP port |
+| `--sdmlink-listen` | `SDM_CTL_SDMLINK_LISTEN` | `:49153` | Built-in SDM-Link v1 TCP sink port |
+| `--lms-server` | `SDM_CTL_LMS_SERVER` | `""` (auto) | Optional Music Assistant / LMS `host[:3483]` |
+| `--name` | `SDM_CTL_NAME` | `SDM Audio Transport` | Advertised friendly name |
+| `--dsd-mode` | `SDM_CTL_DSD_MODE` | `native` | Initial DSD output mode (`native` \| `dop`) |
+| `--state-path` | `SDM_CTL_STATE_PATH` | `/etc/sdm-ctl/state.json` | Persisted user configuration file |
+| `--no-mdns` | — | `false` | Disable built-in mDNS responder |
+| `--no-slimproto` | — | `false` | Disable built-in SlimProto client |
+
+---
+
+## REST API Summary
+
+- `GET  /api/v1/status` — full system, DAC, transport, ALSA, and RT determinism snapshot
+- `GET  /api/v1/ws/telemetry` — live 250 ms Server-Sent Events (SSE) stream
+- `POST /api/v1/play` / `/stop` / `/seek` / `/release` — direct HTTP playback & device lock control
+- `POST /api/v1/input` — input policy (`auto` \| `upnp` \| `slimproto` \| `airplay` \| `sdmlink`)
+- `POST /api/v1/mode` — hot-reload DSD mode (`native` \| `dop`)
+- `POST /api/v1/audio/config` — hot-reload ALSA buffer preset (`low` \| `balanced` \| `safe`) & I/O (`rw` \| `mmap`)
+- `POST /api/v1/volume` — UAC2 hardware volume, mute, and `bit_perfect_lock`
+- `POST /api/v1/hardware/rescan` / `/hardware/select` — USB DAC rescan & selection
+- `POST /api/v1/slimproto/server` — set & persist Music Assistant / LMS server address
+- `POST /api/v1/testbench/start` / `/stop` / `/sweep` — 64-bit signal generator & automated DAC rate sweep
+- `POST /api/v1/telemetry/xrun/reset` / `/scope/reset` — reset XRUN counter & RT Latency Scope stats
+
+---
+
+## License
+
+[MIT](LICENSE)

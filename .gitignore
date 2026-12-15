@@ -1,0 +1,12 @@
+# Build artifacts
+dist/
+*.deb
+*.out
+coverage.txt
+
+# OS & editor junk
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.tmp

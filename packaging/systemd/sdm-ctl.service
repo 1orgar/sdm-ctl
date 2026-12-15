@@ -1,0 +1,20 @@
+[Unit]
+Description=sdm-ctl — Direct ALSA DSD/PCM Player, UPnP DMR, Music Assistant SlimProto, AirPlay RAOP, SDM-Link & Testbench
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/sdm-ctl
+Restart=on-failure
+RestartSec=3
+User=root
+LimitRTPRIO=95
+LimitMEMLOCK=infinity
+Environment=SDM_CTL_LISTEN=:8080
+Environment=SDM_CTL_UPNP_LISTEN=:49152
+Environment=SDM_CTL_AIRPLAY_LISTEN=:5000
+Environment=SDM_CTL_SDMLINK_LISTEN=:49153
+
+[Install]
+WantedBy=multi-user.target

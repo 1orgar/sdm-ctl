@@ -1,0 +1,27 @@
+name: sdm-ctl
+arch: arm64
+platform: linux
+version: "${VERSION}"
+section: sound
+priority: optional
+maintainer: SDM Lab <dev@sdm-ctl.local>
+description: |
+  SDM Control Plane — zero-dependency self-contained audio transport and SDM testbench:
+  direct ALSA Native DSD512 / DoP / FLAC / WAV / AIFF / LPCM engine (zero MPD, zero CGO),
+  built-in UPnP/DLNA MediaRenderer, native Music Assistant / LMS SlimProto client,
+  built-in AirPlay 1 (RAOP) & pure-Go mDNS, SDM-Link v1 raw PCM/DSD transport,
+  automatic RT SCHED_FIFO CPU/IRQ pinning, 64-bit DAC Testbench, and OLED Determinism Scope UI.
+
+contents:
+  - src: ./dist/sdm-ctl-linux-arm64
+    dst: /usr/local/bin/sdm-ctl
+    file_info:
+      mode: 0755
+
+  - src: ./packaging/systemd/sdm-ctl.service
+    dst: /etc/systemd/system/sdm-ctl.service
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: ./packaging/scripts/postinst.sh
