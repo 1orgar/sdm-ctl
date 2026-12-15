@@ -28,9 +28,13 @@ type Config struct {
 	SendSDMLink string // target host:port (e.g. "192.168.1.50:49153")
 	SDMSource   string // file path or "-" for raw stdin
 	SDMFormat   string // raw stdin format: "s32_le", "s16_le", "dsd_u32_be", "dsd_u32_le"
-	SDMRate     int    // raw stdin ALSA frame rate (e.g. 705600 for DSD512)
-	SDMCRC      bool   // enable per-packet CRC32 verification
-	SDMUDP      bool   // use Isochronous MTU-locked UDP audio transport (default true)
+	SDMRate      int    // raw stdin ALSA frame rate (e.g. 705600 for DSD512)
+	SDMCRC       bool   // enable per-packet CRC32 verification
+	SDMUDP       bool   // use Isochronous MTU-locked UDP audio transport (default true)
+	SDMTxTime    bool   // Linux only: enable SO_TXTIME / SCM_TXTIME hardware NIC ETF pacing
+	SDMPrecision bool   // sub-millisecond per-packet hybrid sleep+spin pacer (default true)
+	SDMClockHold bool   // request DAC PLL Clock-Hold (0x69 DSD / 0x00 PCM) during transitions (default true)
+	SDMHoldMs    int    // DAC Clock-Hold timeout in ms (default 5000)
 }
 
 // DefaultConfig returns production defaults targeting ARM64 Linux (DietPi / Debian).
@@ -49,6 +53,9 @@ func DefaultConfig() Config {
 		DryRun:            os.Getenv("SDM_CTL_DRY_RUN") == "1" || os.Getenv("SDM_CTL_DRY_RUN") == "true",
 		SDMCRC:            true,
 		SDMUDP:            true,
+		SDMPrecision:      true,
+		SDMClockHold:      true,
+		SDMHoldMs:         5000,
 	}
 }
 
@@ -79,6 +86,10 @@ func ParseFlags(args []string) (Config, error) {
 	fs.IntVar(&cfg.SDMRate, "sdm-rate", 0, "Raw stdin ALSA frame rate in --send-sdm-link mode (e.g. 705600 for DSD512)")
 	fs.BoolVar(&cfg.SDMCRC, "sdm-crc", cfg.SDMCRC, "Enable CRC32 integrity check on SDM-Link packets")
 	fs.BoolVar(&cfg.SDMUDP, "sdm-udp", cfg.SDMUDP, "Use Isochronous MTU-locked UDP audio plane (--sdm-udp=false for TCP fallback)")
+	fs.BoolVar(&cfg.SDMTxTime, "sdm-txtime", false, "Enable Linux SO_TXTIME / SCM_TXTIME hardware NIC ETF launch-time scheduling")
+	fs.BoolVar(&cfg.SDMPrecision, "sdm-precision", cfg.SDMPrecision, "Sub-millisecond per-packet hybrid precision pacer")
+	fs.BoolVar(&cfg.SDMClockHold, "sdm-clock-hold", cfg.SDMClockHold, "Hold DAC PLL locked with clickless silence (0x69/0x00) during track gaps")
+	fs.IntVar(&cfg.SDMHoldMs, "sdm-hold-ms", cfg.SDMHoldMs, "DAC Clock-Hold timeout in milliseconds")
 
 	if err := fs.Parse(args); err != nil {
 		return cfg, err

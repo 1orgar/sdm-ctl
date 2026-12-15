@@ -263,3 +263,188 @@ func TestParseSSDPResponseWithXSDMLinkHeader(t *testing.T) {
 		t.Fatalf("unexpected name: %q", ep.Name)
 	}
 }
+
+type multiSegmentBackend struct {
+	mu      sync.Mutex
+	opens   int
+	streams [][]byte
+	formats []uint32
+	rates   []int
+	allDone chan struct{}
+	wantCnt int
+}
+
+func (m *multiSegmentBackend) SDMLinkAllowed() error { return nil }
+func (m *multiSegmentBackend) StartSDMLinkStream(_, _ string, r io.Reader, alsaFmt uint32, _, alsaRate int, _ bool) error {
+	m.mu.Lock()
+	m.opens++
+	idx := len(m.streams)
+	m.streams = append(m.streams, nil)
+	m.formats = append(m.formats, alsaFmt)
+	m.rates = append(m.rates, alsaRate)
+	m.mu.Unlock()
+
+	go func(slot int) {
+		data, _ := io.ReadAll(r)
+		m.mu.Lock()
+		m.streams[slot] = data
+		done := slot+1 == m.wantCnt
+		m.mu.Unlock()
+		if done {
+			close(m.allDone)
+		}
+	}(idx)
+	return nil
+}
+func (m *multiSegmentBackend) StopSDMLinkStream() {}
+func (m *multiSegmentBackend) SDMLinkBufferFillPermille() (uint16, bool) { return 400, false }
+
+func TestSDMLinkInBandReconfigGaplessAndRateSwitch(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	// Expect ONLY 2 ALSA opens for 3 tracks:
+	// Track 1 (DSD512) + Track 2 (DSD512) -> 1 continuous ALSA stream (AckGapless)!
+	// Track 3 (PCM 96k) -> 2nd ALSA stream inside the exact same TCP/UDP session!
+	backend := &multiSegmentBackend{allDone: make(chan struct{}), wantCnt: 2}
+	srv := NewServer("127.0.0.1:0", backend, logger)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("server start failed: %v", err)
+	}
+
+	tcpConn, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(srv.Port()))
+	if err != nil {
+		t.Fatalf("dial tcp: %v", err)
+	}
+	defer tcpConn.Close()
+
+	sendUDPSegment := func(hdr SessionHeader, fillByte byte, expectGapless bool, nextCtrl uint32) []byte {
+		if err := WriteSessionHeader(tcpConn, hdr); err != nil {
+			t.Fatalf("write session hdr: %v", err)
+		}
+		ack, err := ReadAck(tcpConn)
+		if err != nil || (ack.StatusFlags&AckUDPIso) == 0 {
+			t.Fatalf("handshake failed: %+v err=%v", ack, err)
+		}
+		gotGapless := (ack.StatusFlags & AckGapless) != 0
+		if gotGapless != expectGapless {
+			t.Fatalf("segment %s: expected AckGapless=%v, got %v", hdr.StreamName, expectGapless, gotGapless)
+		}
+		sessID, udpPort := DecodeHandshakeUDP(ack.AckSeq)
+		raddr, _ := net.ResolveUDPAddr("udp", "127.0.0.1:"+strconv.Itoa(int(udpPort)))
+		uconn, err := net.DialUDP("udp", nil, raddr)
+		if err != nil {
+			t.Fatalf("dial udp: %v", err)
+		}
+		defer uconn.Close()
+
+		var total bytes.Buffer
+		for seq := uint32(1); seq <= 10; seq++ {
+			payload := bytes.Repeat([]byte{fillByte}, DefaultUDPPayload)
+			total.Write(payload)
+			wire := EncodeUDPPacket(nil, UDPPacketHeader{SessionID: sessID, Seq: seq}, payload, true)
+			_, _ = uconn.Write(wire)
+		}
+		if err := WriteControlPacket(tcpConn, 11, nextCtrl); err != nil {
+			t.Fatalf("write control packet: %v", err)
+		}
+		return total.Bytes()
+	}
+
+	t1 := sendUDPSegment(SessionHeader{
+		Version: ProtoVersion, Flags: FlagDSD | FlagCRC32 | FlagUDPIso,
+		Format: WireFmtDSDU32BE, Channels: 2, SampleRate: 705600, PeriodFrames: 168, StreamName: "track1.dff",
+	}, 0xA1, false, CtrlMagicReconfig)
+
+	t2 := sendUDPSegment(SessionHeader{
+		Version: ProtoVersion, Flags: FlagDSD | FlagCRC32 | FlagUDPIso,
+		Format: WireFmtDSDU32BE, Channels: 2, SampleRate: 705600, PeriodFrames: 168, StreamName: "track2.dff",
+	}, 0xB2, true, CtrlMagicReconfig)
+
+	t3 := sendUDPSegment(SessionHeader{
+		Version: ProtoVersion, Flags: FlagCRC32 | FlagUDPIso,
+		Format: WireFmtS32LE, Channels: 2, SampleRate: 96000, PeriodFrames: 168, StreamName: "track3.wav",
+	}, 0x3C, false, CtrlMagicEOS)
+
+	select {
+	case <-backend.allDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for multi-segment In-Band SDMR stream")
+	}
+
+	backend.mu.Lock()
+	defer backend.mu.Unlock()
+	if backend.opens != 2 {
+		t.Fatalf("expected exactly 2 ALSA opens (gapless DSD512 + switched PCM96k), got %d", backend.opens)
+	}
+	wantDSD := append(append([]byte(nil), t1...), t2...)
+	if !bytes.Equal(backend.streams[0], wantDSD) {
+		t.Fatalf("gapless DSD512 stream mismatch: got %d bytes want %d", len(backend.streams[0]), len(wantDSD))
+	}
+	if !bytes.Equal(backend.streams[1], t3) {
+		t.Fatalf("switched PCM96k stream mismatch: got %d bytes want %d", len(backend.streams[1]), len(t3))
+	}
+}
+
+func TestSDMLinkClockHoldInjectsClicklessDSDSilence(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	backend := &multiSegmentBackend{allDone: make(chan struct{}), wantCnt: 1}
+	srv := NewServer("127.0.0.1:0", backend, logger)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("server start failed: %v", err)
+	}
+
+	tcpConn, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(srv.Port()))
+	if err != nil {
+		t.Fatalf("dial tcp: %v", err)
+	}
+	defer tcpConn.Close()
+
+	if err := WriteSessionHeader(tcpConn, SessionHeader{
+		Version:      ProtoVersion,
+		Flags:        FlagDSD | FlagUDPIso | FlagClockHold,
+		Format:       WireFmtDSDU32BE,
+		Channels:     2,
+		SampleRate:   88200, // DSD64
+		PeriodFrames: 168,
+		ClockHoldMs:  500,
+		StreamName:   "hold-test.dff",
+	}); err != nil {
+		t.Fatalf("write hdr: %v", err)
+	}
+	ack, err := ReadAck(tcpConn)
+	if err != nil || (ack.StatusFlags&AckUDPIso) == 0 {
+		t.Fatalf("handshake failed: %+v err=%v", ack, err)
+	}
+
+	// Trigger explicit Clock-Hold ("SDMH") for ~45ms, then send graceful EOS!
+	if err := WriteControlPacket(tcpConn, 1, CtrlMagicHold); err != nil {
+		t.Fatalf("write SDMH: %v", err)
+	}
+	time.Sleep(45 * time.Millisecond)
+	if err := WriteControlPacket(tcpConn, 1, CtrlMagicEOS); err != nil {
+		t.Fatalf("write EOS: %v", err)
+	}
+
+	select {
+	case <-backend.allDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Clock-Hold test completion")
+	}
+
+	backend.mu.Lock()
+	got := backend.streams[0]
+	backend.mu.Unlock()
+	if len(got) == 0 {
+		t.Fatal("expected clickless 0x69 DSD silence bytes injected during Clock-Hold, got 0 bytes")
+	}
+	for i, b := range got {
+		if b != 0x69 {
+			t.Fatalf("expected 0x69 zero-DC DSD silence at byte %d, got 0x%02x", i, b)
+		}
+	}
+}

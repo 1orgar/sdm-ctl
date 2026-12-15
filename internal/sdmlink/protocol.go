@@ -15,14 +15,21 @@ const (
 	MagicUDP     = "SU"
 	ProtoVersion = 1
 
-	DefaultListenAddr = ":49153"
-	DefaultPort       = 49153
+	DefaultListenAddr  = ":49153"
+	DefaultPort        = 49153
+	DefaultClockHoldMs = 5000 // 5s default DAC PLL clock-hold when FlagClockHold is set
 
 	// Session flags (SessionHeader.Flags, offset 5)
-	FlagDSD    uint8 = 1 << 0 // 0x01: stream carries 1-bit Native DSD
-	FlagDoP    uint8 = 1 << 1 // 0x02: stream carries DoP inside S32_LE
-	FlagCRC32  uint8 = 1 << 2 // 0x04: packets carry IEEE CRC32 checksum
-	FlagUDPIso uint8 = 1 << 3 // 0x08: use Isochronous MTU-locked UDP data plane + 50ms SACK / NACK ARQ
+	FlagDSD       uint8 = 1 << 0 // 0x01: stream carries 1-bit Native DSD
+	FlagDoP       uint8 = 1 << 1 // 0x02: stream carries DoP inside S32_LE
+	FlagCRC32     uint8 = 1 << 2 // 0x04: packets carry IEEE CRC32 checksum
+	FlagUDPIso    uint8 = 1 << 3 // 0x08: use Isochronous MTU-locked UDP data plane + 50ms SACK / NACK ARQ
+	FlagClockHold uint8 = 1 << 4 // 0x10: keep ALSA DAC clock locked with clickless silence (0x69 DSD / 0x00 PCM) during pauses/transitions
+
+	// In-Band Control Opcodes carried in PacketHeader.CRC32 when PacketHeader.PayloadLen == 0
+	CtrlMagicEOS      uint32 = 0x00000000 // Graceful End-of-Stream (close session)
+	CtrlMagicReconfig uint32 = 0x53444D52 // "SDMR": In-Band Reconfigure / Next Track (followed immediately by a new SessionHeader on TCP)
+	CtrlMagicHold     uint32 = 0x53444D48 // "SDMH": Enter Clock-Hold pause (feed 0x69/0x00 silence up to ClockHoldMs without dropping DAC PLL)
 
 	// Wire audio formats (SessionHeader.Format, offset 6..7)
 	WireFmtS16LE    uint16 = 0
@@ -37,10 +44,11 @@ const (
 	AckRejected uint16 = 1 << 2 // 0x0004: session rejected by endpoint
 	AckUDPIso   uint16 = 1 << 3 // 0x0008: confirms Isochronous UDP mode (handshake AckSeq packs SessionID<<16 | UDPPort)
 	AckNACK     uint16 = 1 << 4 // 0x0010: selective ARQ retransmit request (AckSeq=firstMissingSeq, BufferFillPermille=count)
+	AckGapless  uint16 = 1 << 5 // 0x0020: confirms In-Band SDMR reused open ALSA sink without DAC clock unlock
 
 	// UDP datagram flags (UDPPacketHeader.Flags, offset 10..11)
 	UDPFlagRetransmit uint16 = 1 << 0 // 0x0001: retransmitted datagram in response to AckNACK
-	UDPFlagEOS        uint16 = 1 << 1 // 0x0002: graceful end-of-stream marker
+	UDPFlagEOS        uint16 = 1 << 1 // 0x0002: graceful end-of-stream / end-of-segment marker
 
 	// MTU-locked Isochronous UDP sizing:
 	// 16B header + 1344B payload = 1360B total UDP payload -> zero IP fragmentation across IPv4 (1472),
@@ -54,7 +62,7 @@ const (
 	maxPacketBytes = 1024 * 1024 // 1 MiB safety limit per TCP frame packet
 )
 
-// SessionHeader initializes an SDM-Link v1 raw PCM/DSD transport session over TCP :49153.
+// SessionHeader initializes or reconfigures (after CtrlMagicReconfig "SDMR") an SDM-Link v1 session.
 type SessionHeader struct {
 	Version      uint8
 	Flags        uint8
@@ -62,10 +70,23 @@ type SessionHeader struct {
 	Channels     uint16
 	SampleRate   uint32 // ALSA frame rate (e.g. 44100, 384000, or 705600 for DSD512)
 	PeriodFrames uint32 // preferred pacing chunk in ALSA frames
+	ClockHoldMs  uint16 // offset 18..19: DAC clock-hold duration in ms when FlagClockHold is set (0 => DefaultClockHoldMs 5000ms)
 	StreamName   string
 }
 
-// PacketHeader precedes each raw audio payload chunk in TCP mode (PayloadLen == 0 marks graceful EOS).
+// EffectiveClockHoldMs returns the configured clock-hold duration in milliseconds (0 if FlagClockHold is not set).
+func (h SessionHeader) EffectiveClockHoldMs() int {
+	if (h.Flags & FlagClockHold) == 0 {
+		return 0
+	}
+	if h.ClockHoldMs == 0 {
+		return DefaultClockHoldMs
+	}
+	return int(h.ClockHoldMs)
+}
+
+// PacketHeader precedes TCP audio chunks or carries In-Band Control commands when PayloadLen == 0
+// (CRC32 == 0 for EOS, "SDMR" for In-Band Reconfig, "SDMH" for Clock-Hold pause).
 type PacketHeader struct {
 	Seq        uint32
 	PayloadLen uint32
@@ -183,7 +204,8 @@ func WriteSessionHeader(w io.Writer, h SessionHeader) error {
 	binary.BigEndian.PutUint16(raw[8:10], h.Channels)
 	binary.BigEndian.PutUint32(raw[10:14], h.SampleRate)
 	binary.BigEndian.PutUint32(raw[14:18], h.PeriodFrames)
-	// bytes 18..30 reserved
+	binary.BigEndian.PutUint16(raw[18:20], h.ClockHoldMs)
+	// bytes 20..30 reserved
 	binary.BigEndian.PutUint16(raw[30:32], uint16(len(nameBytes)))
 
 	if _, err := w.Write(raw[:]); err != nil {
@@ -229,6 +251,7 @@ func ReadSessionHeader(r io.Reader) (SessionHeader, error) {
 		Channels:     binary.BigEndian.Uint16(raw[8:10]),
 		SampleRate:   binary.BigEndian.Uint32(raw[10:14]),
 		PeriodFrames: binary.BigEndian.Uint32(raw[14:18]),
+		ClockHoldMs:  binary.BigEndian.Uint16(raw[18:20]),
 		StreamName:   name,
 	}
 	if h.Channels == 0 || h.Channels > 8 || h.SampleRate == 0 {
@@ -284,6 +307,16 @@ func ParseUDPPacket(pkt []byte) (UDPPacketHeader, []byte, error) {
 	return hdr, pkt[UDPHeaderBytes : UDPHeaderBytes+int(hdr.PayloadLen)], nil
 }
 
+// WriteControlPacket writes a 12-byte In-Band Control marker (PayloadLen == 0, ctrlMagic = CtrlMagicEOS / CtrlMagicReconfig / CtrlMagicHold).
+func WriteControlPacket(w io.Writer, seq uint32, ctrlMagic uint32) error {
+	var hdr [12]byte
+	binary.BigEndian.PutUint32(hdr[0:4], seq)
+	binary.BigEndian.PutUint32(hdr[4:8], 0)
+	binary.BigEndian.PutUint32(hdr[8:12], ctrlMagic)
+	_, err := w.Write(hdr[:])
+	return err
+}
+
 // WritePacket writes a 12-byte TCP PacketHeader followed by payload bytes.
 func WritePacket(w io.Writer, seq uint32, payload []byte, withCRC bool) error {
 	var hdr [12]byte
@@ -303,7 +336,7 @@ func WritePacket(w io.Writer, seq uint32, payload []byte, withCRC bool) error {
 	return nil
 }
 
-// ReadPacketHeader reads a 12-byte SDM-Link TCP data packet header.
+// ReadPacketHeader reads a 12-byte SDM-Link TCP data or control packet header.
 func ReadPacketHeader(r io.Reader) (PacketHeader, error) {
 	var hdr [12]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {

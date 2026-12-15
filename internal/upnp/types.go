@@ -72,7 +72,7 @@ func (a SDMLinkAnnouncement) HeaderValue() string {
 		maxPCM = 768000
 	}
 	return fmt.Sprintf(
-		"v1;port=%d;udp_port=%d;transport=udp-iso,tcp;mtu=%d;dsd=%d;pcm=%d;formats=s16_le,s24_3le,s32_le,dsd_u32_be,dsd_u32_le",
+		"v1;port=%d;udp_port=%d;transport=udp-iso,tcp;mtu=%d;dsd=%d;pcm=%d;features=reconfig,clock-hold,txtime;formats=s16_le,s24_3le,s32_le,dsd_u32_be,dsd_u32_le",
 		a.Port, udpPort, mtu, a.MaxDSD, maxPCM,
 	)
 }

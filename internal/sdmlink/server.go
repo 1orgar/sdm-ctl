@@ -25,15 +25,17 @@ type Backend interface {
 	SDMLinkBufferFillPermille() (permille uint16, xrun bool)
 }
 
-// SessionInfo exposes live SDM-Link transport telemetry (both Isochronous UDP and TCP modes).
+// SessionInfo exposes live SDM-Link transport telemetry (Isochronous UDP, TCP, Clock-Hold & Gapless Reconfig).
 type SessionInfo struct {
 	Active      bool   `json:"active"`
 	Transport   string `json:"transport,omitempty"` // "udp-iso" or "tcp"
+	ClockHold   bool   `json:"clock_hold,omitempty"`
 	Client      string `json:"client,omitempty"`
 	StreamName  string `json:"stream_name,omitempty"`
 	Format      string `json:"format,omitempty"`
 	SampleRate  int    `json:"sample_rate,omitempty"`
 	IsDSD       bool   `json:"is_dsd,omitempty"`
+	Segments    uint64 `json:"segments"`
 	Packets     uint64 `json:"packets"`
 	Retransmits uint64 `json:"retransmits"`
 	Substituted uint64 `json:"substituted"`
@@ -48,8 +50,29 @@ type activeUDPSession struct {
 	crcErrs  atomic.Uint64
 }
 
+type openALSAPipe struct {
+	pr         *io.PipeReader
+	pw         *io.PipeWriter
+	alsaFmt    uint32
+	channels   int
+	sampleRate uint32
+	isDSD      bool
+}
+
+func (p *openALSAPipe) close() {
+	if p.pw != nil {
+		_ = p.pw.Close()
+		p.pw = nil
+	}
+	if p.pr != nil {
+		_ = p.pr.Close()
+		p.pr = nil
+	}
+}
+
 // Server is the built-in NAA / Diretta-style ultra-low-noise raw PCM/DSD network sink,
-// supporting both Isochronous MTU-locked UDP (:49153/udp) and legacy TCP (:49153/tcp).
+// supporting Isochronous MTU-locked UDP (:49153/udp), TCP fallback (:49153/tcp),
+// In-Band gapless/multi-rate reconfiguration ("SDMR"), and zero-DC Clock-Hold ("SDMH").
 type Server struct {
 	listenAddr string
 	backend    Backend
@@ -67,7 +90,7 @@ type Server struct {
 	info       SessionInfo
 }
 
-// NewServer constructs an SDM-Link v1 receiver (TCP control/fallback + Isochronous UDP audio).
+// NewServer constructs an SDM-Link v1 receiver.
 func NewServer(listenAddr string, backend Backend, logger *slog.Logger) *Server {
 	if listenAddr == "" {
 		listenAddr = DefaultListenAddr
@@ -105,6 +128,9 @@ func (s *Server) StatusString() string {
 		if mode == "" {
 			mode = "tcp"
 		}
+		if s.info.ClockHold {
+			return fmt.Sprintf("%s · hold :%d", mode, s.listenPort)
+		}
 		return fmt.Sprintf("%s :%d", mode, s.listenPort)
 	}
 	return fmt.Sprintf("ready :%d (tcp+udp)", s.listenPort)
@@ -118,10 +144,10 @@ func (s *Server) SessionInfo() SessionInfo {
 
 	if us := s.udpSess.Load(); us != nil {
 		_, retrans, subst := us.ring.Stats()
-		info.Packets = us.packets.Load()
-		info.Retransmits = retrans
-		info.Substituted = subst
-		info.CRCErrors = us.crcErrs.Load()
+		info.Packets += us.packets.Load()
+		info.Retransmits += retrans
+		info.Substituted += subst
+		info.CRCErrors += us.crcErrs.Load()
 	}
 	return info
 }
@@ -155,7 +181,6 @@ func (s *Server) Start(ctx context.Context) error {
 		tcpPort = ta.Port
 	}
 
-	// Bind Isochronous UDP audio socket on the same port as TCP (or ephemeral fallback).
 	udpAddrStr := net.JoinHostPort(host, strconv.Itoa(tcpPort))
 	udpAddr, err := net.ResolveUDPAddr("udp", udpAddrStr)
 	var udpConn *net.UDPConn
@@ -170,7 +195,7 @@ func (s *Server) Start(ctx context.Context) error {
 			return fmt.Errorf("sdm-link udp listen: %w", err)
 		}
 	}
-	_ = udpConn.SetReadBuffer(1024 * 1024) // 1 MiB kernel socket buffer for DSD512+
+	_ = udpConn.SetReadBuffer(1024 * 1024)
 
 	udpPort := tcpPort
 	if ua, ok := udpConn.LocalAddr().(*net.UDPAddr); ok && ua.Port > 0 {
@@ -261,6 +286,14 @@ func (s *Server) allocSessionID() uint16 {
 	return s.nextSessID
 }
 
+func (s *Server) setClockHoldState(conn net.Conn, active bool) {
+	s.mu.Lock()
+	if s.activeConn == conn {
+		s.info.ClockHold = active
+	}
+	s.mu.Unlock()
+}
+
 func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
@@ -281,20 +314,6 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		return
 	}
 
-	alsaFmt, err := WireFormatToALSA(hdr.Format)
-	if err != nil {
-		_ = WriteAck(conn, AckPacket{StatusFlags: AckRejected})
-		return
-	}
-	isDSD := (hdr.Flags&FlagDSD) != 0 || alsaFmt == player.FmtDSDU32BE || alsaFmt == player.FmtDSDU32LE
-	checkCRC := (hdr.Flags & FlagCRC32) != 0
-	wantUDPIso := (hdr.Flags & FlagUDPIso) != 0
-
-	transportMode := "tcp"
-	if wantUDPIso {
-		transportMode = "udp-iso"
-	}
-
 	// Preempt any previous SDM-Link session cleanly.
 	s.udpSess.Store(nil)
 	s.mu.Lock()
@@ -302,24 +321,18 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	s.activeConn = conn
 	udpPort := s.udpPort
 	s.info = SessionInfo{
-		Active:     true,
-		Transport:  transportMode,
-		Client:     conn.RemoteAddr().String(),
-		StreamName: hdr.StreamName,
-		Format:     player.FormatName(alsaFmt),
-		SampleRate: int(hdr.SampleRate),
-		IsDSD:      isDSD,
+		Active: true,
+		Client: conn.RemoteAddr().String(),
 	}
 	s.mu.Unlock()
 	if oldConn != nil && oldConn != conn {
 		_ = oldConn.Close()
 	}
 
-	pr, pw := io.Pipe()
+	var pipe openALSAPipe
 	defer func() {
 		s.udpSess.Store(nil)
-		_ = pw.Close()
-		_ = pr.Close()
+		pipe.close()
 		s.mu.Lock()
 		wasCurrent := s.activeConn == conn
 		if wasCurrent {
@@ -332,78 +345,212 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		}
 	}()
 
-	title := hdr.StreamName
-	if title == "" {
-		title = "SDM-Link (" + conn.RemoteAddr().String() + ")"
-	}
-	khz := fmt.Sprintf("%.1f kHz", float64(hdr.SampleRate)/1000.0)
-	if hdr.SampleRate%1000 == 0 {
-		khz = fmt.Sprintf("%d kHz", hdr.SampleRate/1000)
-	}
-	tag := "TCP"
-	if wantUDPIso {
-		tag = "UDP-ISO"
-	}
-	inputPath := fmt.Sprintf("SDM-Link [%s] · %s (%s)", tag, player.FormatName(alsaFmt), khz)
-	if isDSD {
-		inputPath = fmt.Sprintf("SDM-Link [%s] · Raw DSD %s (%s/fr)", tag, player.FormatName(alsaFmt), khz)
-	}
-
-	if err := s.backend.StartSDMLinkStream(title, inputPath, pr, alsaFmt, int(hdr.Channels), int(hdr.SampleRate), isDSD); err != nil {
-		s.logger.Error("SDM-Link start ALSA failed", "err", err)
-		_ = WriteAck(conn, AckPacket{StatusFlags: AckRejected})
-		return
-	}
-
-	if wantUDPIso {
-		s.serveUDPIsoSession(ctx, conn, br, pw, hdr, alsaFmt, isDSD, checkCRC, uint16(udpPort), title)
-		return
-	}
-
-	// --- Mode B: Legacy TCP Data Plane ---
-	if err := WriteAck(conn, AckPacket{AckSeq: 0, BufferFillPermille: 0, StatusFlags: AckOK}); err != nil {
-		return
-	}
-
-	s.logger.Info("SDM-Link TCP session started",
-		"remote", conn.RemoteAddr().String(),
-		"name", title,
-		"format", player.FormatName(alsaFmt),
-		"alsa_rate", hdr.SampleRate,
-		"dsd", isDSD,
-		"crc32", checkCRC,
-	)
-
-	var buf []byte
+	// Multi-segment loop handles seamless In-Band Reconfiguration ("SDMR") without dropping the TCP/UDP session!
+	curHdr := hdr
 	for {
 		if ctx.Err() != nil {
 			return
 		}
+		alsaFmt, fmtErr := WireFormatToALSA(curHdr.Format)
+		if fmtErr != nil {
+			_ = WriteAck(conn, AckPacket{StatusFlags: AckRejected})
+			return
+		}
+		isDSD := (curHdr.Flags&FlagDSD) != 0 || alsaFmt == player.FmtDSDU32BE || alsaFmt == player.FmtDSDU32LE
+		checkCRC := (curHdr.Flags & FlagCRC32) != 0
+		wantUDPIso := (curHdr.Flags & FlagUDPIso) != 0
+
+		transportMode := "tcp"
+		tag := "TCP"
+		if wantUDPIso {
+			transportMode = "udp-iso"
+			tag = "UDP-ISO"
+		}
+
+		title := curHdr.StreamName
+		if title == "" {
+			title = "SDM-Link (" + conn.RemoteAddr().String() + ")"
+		}
+		khz := fmt.Sprintf("%.1f kHz", float64(curHdr.SampleRate)/1000.0)
+		if curHdr.SampleRate%1000 == 0 {
+			khz = fmt.Sprintf("%d kHz", curHdr.SampleRate/1000)
+		}
+		inputPath := fmt.Sprintf("SDM-Link [%s] · %s (%s)", tag, player.FormatName(alsaFmt), khz)
+		if isDSD {
+			inputPath = fmt.Sprintf("SDM-Link [%s] · Raw DSD %s (%s/fr)", tag, player.FormatName(alsaFmt), khz)
+		}
+
+		// True Gapless check: if ALSA pipe is already open with identical hardware parameters, keep DAC clock locked!
+		gaplessReused := false
+		if pipe.pw != nil &&
+			pipe.alsaFmt == alsaFmt &&
+			pipe.channels == int(curHdr.Channels) &&
+			pipe.sampleRate == curHdr.SampleRate &&
+			pipe.isDSD == isDSD {
+			gaplessReused = true
+		} else {
+			pipe.close()
+			pr, pw := io.Pipe()
+			if err := s.backend.StartSDMLinkStream(title, inputPath, pr, alsaFmt, int(curHdr.Channels), int(curHdr.SampleRate), isDSD); err != nil {
+				_ = pw.Close()
+				_ = pr.Close()
+				s.logger.Error("SDM-Link start ALSA failed", "err", err)
+				_ = WriteAck(conn, AckPacket{StatusFlags: AckRejected})
+				return
+			}
+			pipe = openALSAPipe{
+				pr:         pr,
+				pw:         pw,
+				alsaFmt:    alsaFmt,
+				channels:   int(curHdr.Channels),
+				sampleRate: curHdr.SampleRate,
+				isDSD:      isDSD,
+			}
+		}
+
+		s.mu.Lock()
+		if s.activeConn == conn {
+			s.info.Transport = transportMode
+			s.info.ClockHold = false
+			s.info.StreamName = curHdr.StreamName
+			s.info.Format = player.FormatName(alsaFmt)
+			s.info.SampleRate = int(curHdr.SampleRate)
+			s.info.IsDSD = isDSD
+			s.info.Segments++
+		}
+		s.mu.Unlock()
+
+		var (
+			nextHdr SessionHeader
+			hasNext bool
+		)
+		if wantUDPIso {
+			nextHdr, hasNext = s.serveUDPIsoSegment(ctx, conn, br, pipe.pw, curHdr, alsaFmt, isDSD, checkCRC, gaplessReused, uint16(udpPort), title)
+		} else {
+			nextHdr, hasNext = s.serveTCPSegment(ctx, conn, br, pipe.pw, curHdr, alsaFmt, isDSD, checkCRC, gaplessReused, title)
+		}
+
+		// Accumulate finished UDP segment counters into persistent SessionInfo before moving to next segment.
+		if us := s.udpSess.Swap(nil); us != nil {
+			_, retrans, subst := us.ring.Stats()
+			s.mu.Lock()
+			if s.activeConn == conn {
+				s.info.Packets += us.packets.Load()
+				s.info.Retransmits += retrans
+				s.info.Substituted += subst
+				s.info.CRCErrors += us.crcErrs.Load()
+			}
+			s.mu.Unlock()
+		}
+
+		if !hasNext {
+			return
+		}
+		curHdr = nextHdr
+	}
+}
+
+func (s *Server) serveTCPSegment(
+	ctx context.Context,
+	conn net.Conn,
+	br *bufio.Reader,
+	pw *io.PipeWriter,
+	hdr SessionHeader,
+	alsaFmt uint32,
+	isDSD, checkCRC, gaplessReused bool,
+	title string,
+) (SessionHeader, bool) {
+	ackFlags := AckOK
+	if gaplessReused {
+		ackFlags |= AckGapless
+	}
+	if err := WriteAck(conn, AckPacket{AckSeq: 0, BufferFillPermille: 0, StatusFlags: ackFlags}); err != nil {
+		return SessionHeader{}, false
+	}
+
+	s.logger.Info("SDM-Link TCP segment active",
+		"remote", conn.RemoteAddr().String(),
+		"name", title,
+		"format", player.FormatName(alsaFmt),
+		"alsa_rate", hdr.SampleRate,
+		"gapless_reused", gaplessReused,
+	)
+
+	holdMs := hdr.EffectiveClockHoldMs()
+	if holdMs <= 0 {
+		holdMs = DefaultClockHoldMs
+	}
+	frameBytes := player.BytesPerSample(alsaFmt) * int(hdr.Channels)
+	silenceChunk := makeSilenceChunk(frameBytes, int(hdr.SampleRate), isDSD)
+
+	var buf []byte
+	for {
+		if ctx.Err() != nil {
+			return SessionHeader{}, false
+		}
+		_ = conn.SetReadDeadline(time.Time{})
 		ph, err := ReadPacketHeader(br)
 		if err != nil {
-			return
+			return SessionHeader{}, false
 		}
+
 		if ph.PayloadLen == 0 {
-			return
+			switch ph.CRC32 {
+			case CtrlMagicReconfig:
+				nextHdr, readErr := ReadSessionHeader(br)
+				if readErr != nil {
+					return SessionHeader{}, false
+				}
+				return nextHdr, true
+
+			case CtrlMagicHold:
+				// Clock-Hold loop: feed clickless 0x69/0x00 silence every 10ms until next TCP frame arrives or holdMs expires.
+				s.setClockHoldState(conn, true)
+				_ = WriteAck(conn, AckPacket{AckSeq: ph.Seq, StatusFlags: AckOK})
+				deadline := time.Now().Add(time.Duration(holdMs) * time.Millisecond)
+				for time.Now().Before(deadline) {
+					_ = conn.SetReadDeadline(time.Now().Add(10 * time.Millisecond))
+					_, peekErr := br.Peek(1)
+					if peekErr == nil {
+						_ = conn.SetReadDeadline(time.Time{})
+						s.setClockHoldState(conn, false)
+						break
+					}
+					var ne net.Error
+					if !errors.As(peekErr, &ne) || !ne.Timeout() {
+						return SessionHeader{}, false
+					}
+					if _, wErr := pw.Write(silenceChunk); wErr != nil {
+						return SessionHeader{}, false
+					}
+				}
+				if time.Now().After(deadline) {
+					return SessionHeader{}, false
+				}
+				continue
+
+			default: // CtrlMagicEOS
+				return SessionHeader{}, false
+			}
 		}
+
 		if cap(buf) < int(ph.PayloadLen) {
 			buf = make([]byte, ph.PayloadLen)
 		}
 		payload := buf[:ph.PayloadLen]
 		if _, err := io.ReadFull(br, payload); err != nil {
-			return
+			return SessionHeader{}, false
 		}
 
 		if checkCRC && crc32.ChecksumIEEE(payload) != ph.CRC32 {
 			s.mu.Lock()
 			s.info.CRCErrors++
 			s.mu.Unlock()
-			s.logger.Warn("SDM-Link CRC32 mismatch; dropping corrupted packet", "seq", ph.Seq)
 			continue
 		}
 
 		if _, err := pw.Write(payload); err != nil {
-			return
+			return SessionHeader{}, false
 		}
 
 		s.mu.Lock()
@@ -420,22 +567,22 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			BufferFillPermille: fill,
 			StatusFlags:        flags,
 		}); err != nil {
-			return
+			return SessionHeader{}, false
 		}
 	}
 }
 
-func (s *Server) serveUDPIsoSession(
+func (s *Server) serveUDPIsoSegment(
 	ctx context.Context,
 	conn net.Conn,
 	br *bufio.Reader,
 	pw *io.PipeWriter,
 	hdr SessionHeader,
 	alsaFmt uint32,
-	isDSD, checkCRC bool,
+	isDSD, checkCRC, gaplessReused bool,
 	udpPort uint16,
 	title string,
-) {
+) (SessionHeader, bool) {
 	sessID := s.allocSessionID()
 	frameBytes := player.BytesPerSample(alsaFmt) * int(hdr.Channels)
 	ring := newUDPReorderRing(isDSD, OptimalUDPPayloadBytes(frameBytes))
@@ -447,7 +594,6 @@ func (s *Server) serveUDPIsoSession(
 	}
 	s.udpSess.Store(us)
 
-	// Handshake ACK encodes (SessionID << 16) | ServerUDPPort and sets AckUDPIso.
 	var writeMu sync.Mutex
 	sendCtrlAck := func(ack AckPacket) error {
 		writeMu.Lock()
@@ -455,62 +601,114 @@ func (s *Server) serveUDPIsoSession(
 		return WriteAck(conn, ack)
 	}
 
+	ackFlags := AckOK | AckUDPIso
+	if gaplessReused {
+		ackFlags |= AckGapless
+	}
 	if err := sendCtrlAck(AckPacket{
 		AckSeq:             EncodeHandshakeUDP(sessID, udpPort),
 		BufferFillPermille: 0,
-		StatusFlags:        AckOK | AckUDPIso,
+		StatusFlags:        ackFlags,
 	}); err != nil {
-		return
+		return SessionHeader{}, false
 	}
 
-	s.logger.Info("SDM-Link Isochronous UDP session started",
+	s.logger.Info("SDM-Link Isochronous UDP segment active",
 		"remote", conn.RemoteAddr().String(),
 		"session_id", sessID,
 		"udp_port", udpPort,
 		"name", title,
 		"format", player.FormatName(alsaFmt),
 		"alsa_rate", hdr.SampleRate,
-		"dsd", isDSD,
-		"crc32", checkCRC,
+		"gapless_reused", gaplessReused,
+		"clock_hold_ms", hdr.EffectiveClockHoldMs(),
 	)
 
-	sessCtx, cancel := context.WithCancel(ctx)
+	segCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// Watch TCP control socket for graceful EOS PacketHeader{PayloadLen: 0} or disconnect.
+	var (
+		reconfigMu  sync.Mutex
+		reconfigHdr SessionHeader
+		hasReconfig bool
+		holding     atomic.Bool
+		holdUntilNs atomic.Int64
+	)
+
+	holdDurMs := hdr.EffectiveClockHoldMs()
+	silenceChunk := makeSilenceChunk(frameBytes, int(hdr.SampleRate), isDSD)
+
+	// TCP control watcher handles SDMH (Clock-Hold), SDMR (In-Band Reconfig), and EOS!
 	go func() {
-		ph, err := ReadPacketHeader(br)
-		if err == nil && ph.PayloadLen == 0 && ph.Seq > 0 {
-			// Give in-flight UDP packets up to 60ms to reach the reorder ring before forcing EOS.
-			deadline := time.Now().Add(60 * time.Millisecond)
-			for time.Now().Before(deadline) {
-				gotSeq, _, _ := ring.Stats()
-				if gotSeq+1 >= uint64(ph.Seq) {
-					break
-				}
-				time.Sleep(3 * time.Millisecond)
+		for {
+			ph, err := ReadPacketHeader(br)
+			if err != nil {
+				time.Sleep(15 * time.Millisecond)
+				ring.MarkEOS()
+				cancel()
+				return
 			}
-			ring.Push(ph.Seq, UDPFlagEOS, nil)
-			return
+			if ph.PayloadLen != 0 {
+				continue
+			}
+
+			switch ph.CRC32 {
+			case CtrlMagicHold:
+				ms := holdDurMs
+				if ms <= 0 {
+					ms = DefaultClockHoldMs
+				}
+				holdUntilNs.Store(time.Now().Add(time.Duration(ms) * time.Millisecond).UnixNano())
+				holding.Store(true)
+				s.setClockHoldState(conn, true)
+				ring.wake()
+				continue
+
+			case CtrlMagicReconfig:
+				nextHdr, readErr := ReadSessionHeader(br)
+				if readErr != nil {
+					ring.MarkEOS()
+					cancel()
+					return
+				}
+				reconfigMu.Lock()
+				reconfigHdr = nextHdr
+				hasReconfig = true
+				reconfigMu.Unlock()
+
+				holding.Store(false)
+				s.setClockHoldState(conn, false)
+				waitForUDPTail(ring, ph.Seq, 60*time.Millisecond)
+				ring.Push(ph.Seq, UDPFlagEOS, nil)
+				return
+
+			default: // CtrlMagicEOS
+				holding.Store(false)
+				s.setClockHoldState(conn, false)
+				waitForUDPTail(ring, ph.Seq, 60*time.Millisecond)
+				ring.Push(ph.Seq, UDPFlagEOS, nil)
+				return
+			}
 		}
-		// Peer disconnected abruptly -> wait briefly for tail UDP packets and close.
-		time.Sleep(15 * time.Millisecond)
-		ring.MarkEOS()
-		cancel()
 	}()
 
-	// Periodic 50ms SACK beacon (20 Hz instead of 4000 Hz per-packet TCP ACKs!).
 	beaconTicker := time.NewTicker(50 * time.Millisecond)
 	defer beaconTicker.Stop()
 
-	drainTicker := time.NewTicker(4 * time.Millisecond)
+	drainTicker := time.NewTicker(5 * time.Millisecond)
 	defer drainTicker.Stop()
 
+	lastAudioAt := time.Now()
+	lastHoldWrite := time.Time{}
 	var chunk [MaxUDPPayload]byte
+
 	for {
 		select {
-		case <-sessCtx.Done():
-			return
+		case <-segCtx.Done():
+			reconfigMu.Lock()
+			nh, ok := reconfigHdr, hasReconfig
+			reconfigMu.Unlock()
+			return nh, ok
 
 		case <-beaconTicker.C:
 			lastSeq, _, _ := ring.Stats()
@@ -524,17 +722,17 @@ func (s *Server) serveUDPIsoSession(
 				BufferFillPermille: fill,
 				StatusFlags:        flags,
 			}); err != nil {
-				return
+				return SessionHeader{}, false
 			}
 
 		case <-ring.notifyCh:
 		case <-drainTicker.C:
 		}
 
+		wroteRealAudio := false
 		for {
 			n, nackSeq, nackCnt, done := ring.Pop(chunk[:])
 			if nackCnt > 0 {
-				// Issue instant selective ARQ retransmit request over TCP_NODELAY control channel!
 				_ = sendCtrlAck(AckPacket{
 					AckSeq:             nackSeq,
 					BufferFillPermille: nackCnt,
@@ -543,15 +741,84 @@ func (s *Server) serveUDPIsoSession(
 			}
 			if n > 0 {
 				if _, err := pw.Write(chunk[:n]); err != nil {
-					return
+					return SessionHeader{}, false
+				}
+				wroteRealAudio = true
+				lastAudioAt = time.Now()
+				if holding.Swap(false) {
+					s.setClockHoldState(conn, false)
+				}
+				if holdDurMs > 0 {
+					holdUntilNs.Store(lastAudioAt.Add(time.Duration(holdDurMs) * time.Millisecond).UnixNano())
 				}
 			}
 			if done {
-				return
+				reconfigMu.Lock()
+				nh, ok := reconfigHdr, hasReconfig
+				reconfigMu.Unlock()
+				return nh, ok
 			}
 			if n == 0 {
 				break
 			}
 		}
+
+		// Clock-Hold zero-DC silence injection: keeps DAC PLL locked during explicit SDMH pause or inter-track gap!
+		if !wroteRealAudio {
+			now := time.Now()
+			isExplicitHold := holding.Load()
+			isAutoHold := holdDurMs > 0 && now.Sub(lastAudioAt) >= 15*time.Millisecond && holdUntilNs.Load() > 0
+			if isExplicitHold || isAutoHold {
+				until := holdUntilNs.Load()
+				if until > 0 && now.UnixNano() > until {
+					if isExplicitHold {
+						return SessionHeader{}, false
+					}
+				} else if now.Sub(lastHoldWrite) >= 10*time.Millisecond {
+					fill, _ := s.backend.SDMLinkBufferFillPermille()
+					if fill < 700 {
+						if _, err := pw.Write(silenceChunk); err != nil {
+							return SessionHeader{}, false
+						}
+						lastHoldWrite = now
+					}
+				}
+			}
+		}
 	}
+}
+
+func waitForUDPTail(ring *udpReorderRing, targetEOSSeq uint32, maxWait time.Duration) {
+	if targetEOSSeq <= 1 {
+		return
+	}
+	deadline := time.Now().Add(maxWait)
+	for time.Now().Before(deadline) {
+		gotSeq, _, _ := ring.Stats()
+		if gotSeq+1 >= uint64(targetEOSSeq) {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// makeSilenceChunk builds ~10ms of frame-aligned clickless silence (0x69 for Native DSD, 0x00 for PCM).
+func makeSilenceChunk(frameBytes, sampleRate int, isDSD bool) []byte {
+	if frameBytes <= 0 {
+		frameBytes = 8
+	}
+	frames := sampleRate / 100 // ~10ms
+	if frames < 168 {
+		frames = 168
+	}
+	if frames > 8192 {
+		frames = 8192
+	}
+	buf := make([]byte, frames*frameBytes)
+	if isDSD {
+		for i := range buf {
+			buf[i] = 0x69
+		}
+	}
+	return buf
 }

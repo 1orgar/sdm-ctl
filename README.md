@@ -21,7 +21,7 @@
   1. **UPnP / DLNA MediaRenderer (`DMR-1.50`)** — SSDP (`IP_MULTICAST_TTL=4`, VLAN-relay friendly), SOAP `AVTransport` / `RenderingControl` / `ConnectionManager`, GENA events; verified with Home Assistant `dlna_dmr`, Audirvana, BubbleUPnP, mconnect.
   2. **Music Assistant / Lyrion (LMS) Native SlimProto Client** — full pure-Go Squeezelite (`HELO` with `MaxSampleRate` & `CanDSD=1`, `strm`, `RESP`, `STAT`, `audg`), automatic UDP `:3483` discovery + persistent manual server IP override in Web UI for routed VLANs.
   3. **AirPlay 1 (RAOP)** — pure-Go RTSP/1.0 + 3-socket UDP RTP (reorder jitter buffer, retransmit, NTP timing), RSA-2048 challenge/key decryption, AES-128-CBC, pure-Go ALAC & L16 decoding, DMAP (`Artist — Title`) metadata.
-  4. **`SDM-Link v1` (Isochronous UDP + TCP Raw Transport)** — lightweight binary protocol (`:49153/tcp+udp`) for streaming pre-decoded raw PCM (`S16_LE`/`S24_3LE`/`S32_LE`) or raw Native DSD (`DSD_U32_BE`/`LE` up to DSD512+) via **MTU-locked 1360 B Isochronous UDP datagrams** (`SYS_RECVMMSG` batch read, 64-slot reorder ring, selective `NACK` ARQ, 20 Hz `SACK` buffer beacon) with TCP fallback. Includes built-in CLI sender (`--send-sdm-link`) and full [wire protocol specification](docs/SDM-LINK-SPEC.md).
+  4. **`SDM-Link v1` (Isochronous UDP + `SO_TXTIME` + In-Band Gapless/Clock-Hold)** — lightweight binary protocol (`:49153/tcp+udp`) for streaming pre-decoded raw PCM (`S16_LE`/`S24_3LE`/`S32_LE`) or raw Native DSD (`DSD_U32_BE`/`LE` up to DSD512+) via **MTU-locked 1360 B Isochronous UDP datagrams** (`SYS_RECVMMSG` batch read, Linux `SO_TXTIME` / `SCM_TXTIME` hardware ETF NIC launch-time + sub-ms hybrid pacer, In-Band `"SDMR"` gapless/multi-rate switching, `"SDMH"` zero-DC `0x69` DAC PLL Clock-Hold, selective `NACK` ARQ, 20 Hz `SACK` buffer beacon, and UPnP/SSDP `X-SDM-LINK` auto-discovery). Includes built-in CLI sender (`--send-sdm-link`) and full [wire protocol specification](docs/SDM-LINK-SPEC.md).
 
 - **Built-In Pure-Go mDNS / Bonjour**
   - Publishes `_http._tcp` (`sdm-ctl.local:8080`), `_raop._tcp` (`<MAC>@<FriendlyName>:5000`), and `_sdmlink._tcp` (`:49153`) with zero `avahi-daemon` / `dbus`.
@@ -122,8 +122,8 @@ apt install ./sdm-ctl_0.6.0_arm64.deb
 Build the native binary for your Mac/PC (`make build`) and stream pre-decoded lossless audio or raw DSD modulator output symmetrically to your `sdm-ctl` endpoint:
 
 ```bash
-# Auto-discover SDM-Link endpoint via UPnP SSDP (`--send-sdm-link auto`) and stream via Isochronous UDP:
-./dist/sdm-ctl --send-sdm-link auto --sdm-source /path/to/album/track.dff
+# Stream multiple tracks seamlessly in a single session (In-Band "SDMR" true gapless + multi-rate switching):
+./dist/sdm-ctl --send-sdm-link auto --sdm-source "track1.dff,track2.dff,track3.flac"
 
 # Or specify explicit host:port:
 ./dist/sdm-ctl --send-sdm-link 192.168.1.50:49153 --sdm-source /path/to/album/track.dff

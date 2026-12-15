@@ -103,7 +103,7 @@ func TestRendererDescriptionAndSOAPFlow(t *testing.T) {
 		t.Fatalf("expected SSDP match for %s, got %v", ServiceSDMLink, matches)
 	}
 	extra := ssdp.extraHeaders()
-	if !strings.Contains(extra, "X-SDM-LINK: v1;port=49153;udp_port=49153;transport=udp-iso,tcp;mtu=1360;dsd=512;pcm=768000") ||
+	if !strings.Contains(extra, "X-SDM-LINK: v1;port=49153;udp_port=49153;transport=udp-iso,tcp;mtu=1360;dsd=512;pcm=768000;features=reconfig,clock-hold,txtime") ||
 		!strings.Contains(extra, "X-SDM-LINK-NAME: SDM Lab DMR") {
 		t.Fatalf("unexpected SSDP extra headers: %q", extra)
 	}

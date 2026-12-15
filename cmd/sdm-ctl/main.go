@@ -60,12 +60,16 @@ func main() {
 			"crc32", cfg.SDMCRC,
 		)
 		if err := sdmlink.SendFileOrStdin(ctx, sdmlink.SendOptions{
-			TargetAddr:  cfg.SendSDMLink,
-			SourcePath:  cfg.SDMSource,
-			RawFormat:   cfg.SDMFormat,
-			RawRate:     cfg.SDMRate,
-			EnableCRC32: cfg.SDMCRC,
-			UseUDPIso:   cfg.SDMUDP,
+			TargetAddr:      cfg.SendSDMLink,
+			SourcePath:      cfg.SDMSource,
+			RawFormat:       cfg.SDMFormat,
+			RawRate:         cfg.SDMRate,
+			EnableCRC32:     cfg.SDMCRC,
+			UseUDPIso:       cfg.SDMUDP,
+			EnableTxTime:    cfg.SDMTxTime,
+			PrecisionPace:   cfg.SDMPrecision,
+			EnableClockHold: cfg.SDMClockHold,
+			ClockHoldMs:     uint16(cfg.SDMHoldMs),
 		}); err != nil && !errors.Is(err, context.Canceled) {
 			logger.Error("SDM-Link send failed", "err", err)
 			os.Exit(1)
