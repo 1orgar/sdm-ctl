@@ -120,6 +120,7 @@ sequenceDiagram
 | `2` | `0x04` | `FlagCRC32` | В каждом пакете заполняется контрольная сумма IEEE CRC32 |
 | `3` | `0x08` | `FlagUDPIso` | **Изохронный UDP-режим** (`1360 B` датаграммы + 20 Гц `SACK` + `NACK` ARQ) |
 | `4` | `0x10` | `FlagClockHold` | **Удержание PLL ЦАПа** истинной тишиной (`0x69` DSD / `0x00` PCM) при паузах и смене треков на время `ClockHoldMs` |
+| `5` | `0x20` | `FlagStreamCRC` | **Сквозная верификация бит-перфектности** (`StreamCRC32` отправителя ↔ `ALSA DMA CRC32` приёмника через `"SDMV"`) |
 
 ---
 
@@ -152,6 +153,7 @@ sequenceDiagram
 | `0x00000000` | `\0\0\0\0` | `CtrlMagicEOS` | **Конец сессии:** дождаться UDP-хвоста до `Seq - 1`, дренировать кольцо, закрыть ALSA и TCP. |
 | `0x53444D52` | `"SDMR"` | `CtrlMagicReconfig` | **In-Band Reconfig / Next Track:** сразу за этими 12 байтами в TCP читается новый `SessionHeader`. Если `Format`, `Channels` и `SampleRate` не изменились — **ALSA остаётся открытой без разрыва клока (True Gapless)**, сервер выдаёт новый `SessionID` и отвечает `Handshake SACK` с флагом `AckGapless = 0x0020`. Если частота/формат изменились — сервер доигрывает хвост до `Seq - 1`, переключает ALSA на новую частоту внутри того же TCP-соединения и отвечает новым `Handshake SACK`. |
 | `0x53444D48` | `"SDMH"` | `CtrlMagicHold` | **Clock-Hold Pause:** сервер переходит в режим удержания PLL ЦАПа и каждые `10 мс` подкармливает ALSA буфером clickless-тишины (`0x69` для Native DSD, `0x00` для PCM) до истечения `ClockHoldMs` (по умолчанию 5 с) либо до прихода следующего аудиопакета / `"SDMR"` / `EOS`. Повторная отправка `"SDMH"` раз в `1–2 с` продлевает удержание клока сколь угодно долго. |
+| `0x53444D56` | `"SDMV"` | `CtrlMagicVerify` | **End-to-End Bit-Exact Proof:** сразу за этими 12 байтами в TCP читаются **4 байта Big-Endian `StreamCRC32`** (итоговый `CRC32-IEEE` всех аудиофреймов сегмента `1..Seq - 1`). Приёмник дописывает хвост до `Seq - 1` в ALSA DMA, сверяет `StreamCRC32 == ALSA_DMA_CRC32` (при `0` подмен дропов) и отвечает `SACK` с флагом `AckVerified = 0x0080` (`AckSeq = ALSA_DMA_CRC32`, `BufferFillPermille = 1` при 100% совпадении). |
 
 ---
 
@@ -160,17 +162,19 @@ sequenceDiagram
 | Смещение | Размер | Тип | Поле | Описание |
 | :---: | :---: | :---: | :--- | :--- |
 | `0..3` | 4 B | `char[4]` | `Magic` | ASCII `"SACK"` (`0x53 0x41 0x43 0x4B`) |
-| `4..7` | 4 B | `uint32 BE` | `AckSeq` | Handshake UDP: `(SessionID << 16) \| ServerUDPPort`; SACK: `lastSeq`; NACK: `firstMissingSeq` |
-| `8..9` | 2 B | `uint16 BE` | `BufferFillPermille` | SACK: `0..1000‰` заполнения ALSA; NACK: число подряд пропущенных пакетов (`1..16`) |
+| `4..7` | 4 B | `uint32 BE` | `AckSeq` | Handshake UDP: `(SessionID << 16) \| ServerUDPPort`; SACK: `lastSeq`; NACK: `firstMissingSeq`; Verify: `ALSA_DMA_CRC32` |
+| `8..9` | 2 B | `uint16 BE` | `BufferFillPermille` | SACK: `0..1000‰` заполнения ALSA; NACK: число подряд пропущенных пакетов (`1..16`); Verify: `1` при совпадении |
 | `10..11` | 2 B | `uint16 BE` | `StatusFlags` | Битовая маска статуса (см. ниже) |
 
 #### Биты `AckPacket.StatusFlags`:
 - `0x0001` (`AckOK`) — тракт активен.
-- `0x0002` (`AckXRUN`) — зафиксирован ALSA underrun (отправителю ускорить шаг на 10%).
+- `0x0002` (`AckXRUN`) — зафиксирован ALSA underrun (PI-PLL отправителя включает быстрый буст восстановления).
 - `0x0004` (`AckRejected`) — сессия отклонена.
 - `0x0008` (`AckUDPIso`) — активен изохронный UDP-режим (`AckSeq` на рукопожатии несёт `SessionID` и `UDPPort`).
 - `0x0010` (`AckNACK`) — селективный запрос повтора потерянных UDP-датаграмм `AckSeq .. AckSeq + BufferFillPermille - 1`.
 - `0x0020` (`AckGapless`) — на рукопожатии после `"SDMR"` подтверждает, что открытый поток ALSA переиспользован **бесшовно без переоткрытия ЦАПа**.
+- `0x0040` (`AckStreamCRC`) — на рукопожатии подтверждает, что приёмник ведёт расчёт `CRC32` на срезе записи в ALSA DMA и принимает `"SDMV"`.
+- `0x0080` (`AckVerified`) — ответ на `"SDMV"` (`AckSeq = ALSA_DMA_CRC32`, `BufferFillPermille = 1` при 100% побитовом совпадении).
 
 ---
 
@@ -220,10 +224,12 @@ constexpr uint8_t  SDM_FLAG_DOP        = 0x02;
 constexpr uint8_t  SDM_FLAG_CRC32      = 0x04;
 constexpr uint8_t  SDM_FLAG_UDP_ISO    = 0x08;
 constexpr uint8_t  SDM_FLAG_CLOCK_HOLD = 0x10;
+constexpr uint8_t  SDM_FLAG_STREAM_CRC = 0x20;
 
 constexpr uint32_t SDM_CTRL_EOS        = 0x00000000;
 constexpr uint32_t SDM_CTRL_RECONFIG   = 0x53444D52; // "SDMR" -> следом шлётся новый SessionHeader
 constexpr uint32_t SDM_CTRL_HOLD       = 0x53444D48; // "SDMH" -> удержание PLL ЦАПа тишиной 0x69/0x00
+constexpr uint32_t SDM_CTRL_VERIFY     = 0x53444D56; // "SDMV" -> следом 4B BE StreamCRC32 для сверки с ALSA DMA
 
 constexpr uint16_t SDM_ACK_OK          = 0x0001;
 constexpr uint16_t SDM_ACK_XRUN        = 0x0002;
@@ -231,6 +237,8 @@ constexpr uint16_t SDM_ACK_REJECTED    = 0x0004;
 constexpr uint16_t SDM_ACK_UDP_ISO     = 0x0008;
 constexpr uint16_t SDM_ACK_NACK        = 0x0010;
 constexpr uint16_t SDM_ACK_GAPLESS     = 0x0020;
+constexpr uint16_t SDM_ACK_STREAM_CRC  = 0x0040;
+constexpr uint16_t SDM_ACK_VERIFIED    = 0x0080;
 
 #pragma pack(push, 1)
 struct SDMLinkSessionHeader {

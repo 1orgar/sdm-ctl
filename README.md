@@ -1,7 +1,7 @@
 # sdm-ctl
 
 > **Zero-daemon, zero-dependency, single-binary (`CGO_ENABLED=0`) bit-perfect audio transport & SDM testbench for ARM64 Linux SBCs.**
-> *Powered by AMR*
+> *Powered by AMR · Canonical reference implementation of [IETF `draft-sholokhov-sdmlink-00`](https://datatracker.ietf.org/doc/draft-sholokhov-sdmlink/) ([sdm-lab.org](https://sdm-lab.org/))*
 
 `sdm-ctl` replaces an entire stack of heavy Linux audio daemons (`mpd`, `upmpdcli`, `shairport-sync`, `nqptp`, `avahi-daemon`, `squeezelite`) with a **single ~8 MB static Go binary (~3.7 MB RSS at runtime)** talking directly to Linux ALSA hardware via raw kernel ioctls and zero-copy `MMAP_INTERLEAVED` DMA rings.
 
@@ -191,9 +191,11 @@ Build the native binary for your Mac/PC (`make build`) and stream pre-decoded lo
 
 ## Specification & Standardization (`SDM Lab`)
 
+- **Published IETF Datatracker Internet-Draft (`draft-sholokhov-sdmlink-00`):** https://datatracker.ietf.org/doc/draft-sholokhov-sdmlink/
+- **Interactive Portal & Compiled RFC Artifacts (`sdm-lab.org`):** https://sdm-lab.org/spec/
 - **Developer Wire Spec & Reference Clients (C/C++20, Rust, Python 3):** [docs/SDM-LINK-SPEC.md](docs/SDM-LINK-SPEC.md)
-- **IETF Internet-Draft (`kramdown-rfc` v3 / RFC 7991):** [docs/draft-sholokhov-sdmlink-00.md](docs/draft-sholokhov-sdmlink-00.md)
-- **IANA RFC 6335 & IETF Submission Guide:** [docs/STANDARDIZATION.md](docs/STANDARDIZATION.md)
+- **IETF Internet-Draft Source (`kramdown-rfc` v3 / RFC 7991):** [docs/draft-sholokhov-sdmlink-00.md](docs/draft-sholokhov-sdmlink-00.md)
+- **IANA RFC 6335 & Independent RFC Stream Guide:** [docs/STANDARDIZATION.md](docs/STANDARDIZATION.md)
 - **Royalty-Free Patent Non-Assertion Pledge (OWFa 1.0):** [docs/SPEC-LICENSE-OWFa-1.0.md](docs/SPEC-LICENSE-OWFa-1.0.md)
 
 ---
