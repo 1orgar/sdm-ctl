@@ -151,3 +151,22 @@ func OptimizeSystemIRQs(logger *slog.Logger) (ethPinned, usbPinned int, governor
 	}
 	return ethPinned, usbPinned, governor
 }
+
+// LockProcessMemory pins all current and future virtual memory pages of sdm-ctl into physical DRAM
+// via mlockall(MCL_CURRENT | MCL_FUTURE) so the RT audio thread never experiences page-fault TLB traps (H9).
+func LockProcessMemory(logger *slog.Logger) bool {
+	const (
+		mclCurrent = 1
+		mclFuture  = 2
+	)
+	if err := syscall.Mlockall(mclCurrent | mclFuture); err != nil {
+		if logger != nil {
+			logger.Debug("mlockall unavailable (check LimitMEMLOCK)", "err", err)
+		}
+		return false
+	}
+	if logger != nil {
+		logger.Info("locked process pages in physical RAM (mlockall MCL_CURRENT|MCL_FUTURE)")
+	}
+	return true
+}

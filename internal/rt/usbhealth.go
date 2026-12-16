@@ -2,6 +2,7 @@ package rt
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -11,44 +12,52 @@ import (
 )
 
 // USBHealthSnapshot reports hardware USB Audio Class 2 URB throughput, link speed,
-// async feedback mode, and physical cable/EMI/power anomalies from sysfs & /dev/kmsg (H8).
+// async feedback mode, DAC crystal clock drift in ppm (H13), and physical cable/EMI/power anomalies (H8).
 type USBHealthSnapshot struct {
-	Attached       bool   `json:"attached"`
-	USBPath        string `json:"usb_path,omitempty"`        // e.g. "2-1"
-	VIDPID         string `json:"vid_pid,omitempty"`         // e.g. "152a:85dd"
-	SpeedMbps      int    `json:"speed_mbps,omitempty"`      // e.g. 480, 12, 5000
-	SpeedLabel     string `json:"speed_label,omitempty"`     // "480M HIGH-SPEED", "12M FULL-SPEED"
-	PacketInterval string `json:"packet_interval,omitempty"` // e.g. "125 us"
-	SyncMode       string `json:"sync_mode,omitempty"`       // e.g. "ASYNC (0x81)"
-	DevicePower    string `json:"device_power,omitempty"`    // "on" / "auto"
-	HubPower       string `json:"hub_power,omitempty"`       // "on" / "auto"
-	URBTotal       uint64 `json:"urb_total"`
-	URBsPerSec     int64  `json:"urbs_per_sec"`
-	CableErrors    uint64 `json:"cable_errors"`
-	IsoDrops       uint64 `json:"iso_drops"`
-	PowerDrops     uint64 `json:"power_drops"`
-	LastError      string `json:"last_error,omitempty"`
-	LastErrorAt    string `json:"last_error_at,omitempty"`
-	Status         string `json:"status"` // "healthy", "warn_fullspeed", "err_cable_emi", "err_xhci_iso", "err_power_vbus", "no_dac"
+	Attached       bool    `json:"attached"`
+	USBPath        string  `json:"usb_path,omitempty"`        // e.g. "2-1"
+	VIDPID         string  `json:"vid_pid,omitempty"`         // e.g. "152a:85dd"
+	SpeedMbps      int     `json:"speed_mbps,omitempty"`      // e.g. 480, 12, 5000
+	SpeedLabel     string  `json:"speed_label,omitempty"`     // "480M HIGH-SPEED", "12M FULL-SPEED"
+	PacketInterval string  `json:"packet_interval,omitempty"` // e.g. "125 us"
+	SyncMode       string  `json:"sync_mode,omitempty"`       // e.g. "ASYNC (0x81)"
+	DevicePower    string  `json:"device_power,omitempty"`    // "on" / "auto"
+	HubPower       string  `json:"hub_power,omitempty"`       // "on" / "auto"
+	URBTotal       uint64  `json:"urb_total"`
+	URBsPerSec     int64   `json:"urbs_per_sec"`
+	FeedbackHz     float64 `json:"feedback_hz,omitempty"`
+	ClockDriftPPM  float64 `json:"clock_drift_ppm"`
+	ClockStable    bool    `json:"clock_stable"`
+	ClockSource    string  `json:"clock_source,omitempty"` // "UAC2-0x81" or "DMA-PLL"
+	CableErrors    uint64  `json:"cable_errors"`
+	IsoDrops       uint64  `json:"iso_drops"`
+	PowerDrops     uint64  `json:"power_drops"`
+	LastError      string  `json:"last_error,omitempty"`
+	LastErrorAt    string  `json:"last_error_at,omitempty"`
+	Status         string  `json:"status"` // "healthy", "warn_fullspeed", "err_cable_emi", "err_xhci_iso", "err_power_vbus", "no_dac"
 }
 
-// USBHealthMonitor watches USB sysfs URB counters and non-blocking Linux /dev/kmsg events.
+// USBHealthMonitor watches USB sysfs URB counters, UAC2 Q16.16 async clock feedback, and Linux /dev/kmsg events.
 type USBHealthMonitor struct {
 	sysRoot    string
 	procAsound string
 	kmsgReader kmsgDrainer
 
-	mu              sync.Mutex
-	lastCardIdx     int
-	lastURB         uint64
-	lastSampleAt    time.Time
-	wasALSARunning  bool
-	urbsPerSec      int64
-	cableErrors     uint64
-	isoDrops        uint64
-	powerDrops      uint64
-	lastError       string
-	lastErrorAt     time.Time
+	mu             sync.Mutex
+	lastCardIdx    int
+	lastURB        uint64
+	lastSampleAt   time.Time
+	wasALSARunning bool
+	urbsPerSec     int64
+	hasClockEMA    bool
+	lastNominalHz  int
+	clockEMAPPM    float64
+	clockStable    bool
+	cableErrors    uint64
+	isoDrops       uint64
+	powerDrops     uint64
+	lastError      string
+	lastErrorAt    time.Time
 }
 
 type kmsgDrainer interface {
@@ -121,6 +130,12 @@ func (m *USBHealthMonitor) IngestKernelLine(line string, alsaRunning bool) {
 
 // Sample refreshes sysfs URB throughput, link speed, UAC2 stream0 sync metadata, and drains /dev/kmsg.
 func (m *USBHealthMonitor) Sample(cardIndex int, alsaRunning bool) USBHealthSnapshot {
+	return m.SampleWithClock(cardIndex, alsaRunning, 0, 0)
+}
+
+// SampleWithClock refreshes USB health and computes live DAC crystal oscillator drift in ppm (H13)
+// from UAC2 0x81 Q16.16 Momentary freq feedback (or monotonic DMA throughput fallback).
+func (m *USBHealthMonitor) SampleWithClock(cardIndex int, alsaRunning bool, nominalRate int, dmaMeasuredHz float64) USBHealthSnapshot {
 	if m.kmsgReader != nil {
 		m.kmsgReader.Drain(func(msg string) {
 			m.IngestKernelLine(msg, alsaRunning)
@@ -131,6 +146,7 @@ func (m *USBHealthMonitor) Sample(cardIndex int, alsaRunning bool) USBHealthSnap
 		m.mu.Lock()
 		m.urbsPerSec = 0
 		m.wasALSARunning = false
+		m.hasClockEMA = false
 		snap := m.baseSnapshotLocked(false, 0)
 		snap.Status = "no_dac"
 		m.mu.Unlock()
@@ -152,7 +168,8 @@ func (m *USBHealthMonitor) Sample(cardIndex int, alsaRunning bool) USBHealthSnap
 	pid := readTrimFile(filepath.Join(usbDir, "idProduct"))
 	devPower := readTrimFile(filepath.Join(usbDir, "power", "control"))
 	hubPower := readTrimFile(filepath.Join(filepath.Dir(usbDir), "power", "control"))
-	pktInterval, syncMode := parseStream0USBInfo(filepath.Join(m.procAsound, fmt.Sprintf("card%d", cardIndex), "stream0"))
+	stream0Path := filepath.Join(m.procAsound, fmt.Sprintf("card%d", cardIndex), "stream0")
+	pktInterval, syncMode, uacFeedbackHz := parseStream0USBInfo(stream0Path, nominalRate)
 
 	if vid == "" || pid == "" {
 		if usbid := readTrimFile(filepath.Join(m.procAsound, fmt.Sprintf("card%d", cardIndex), "usbid")); strings.Contains(usbid, ":") {
@@ -194,6 +211,40 @@ func (m *USBHealthMonitor) Sample(cardIndex int, alsaRunning bool) USBHealthSnap
 
 	if !alsaRunning {
 		m.urbsPerSec = 0
+		m.hasClockEMA = false
+		m.clockStable = false
+	}
+
+	var (
+		fbHz        float64
+		driftPPM    float64
+		clockSource string
+		clockStable bool
+	)
+	if alsaRunning && nominalRate > 0 {
+		if uacFeedbackHz > 0 {
+			fbHz = uacFeedbackHz
+			clockSource = "UAC2-0x81"
+		} else if dmaMeasuredHz > 0 {
+			fbHz = dmaMeasuredHz
+			clockSource = "DMA-PLL"
+		}
+		if fbHz > 0 {
+			rawPPM := ((fbHz - float64(nominalRate)) / float64(nominalRate)) * 1e6
+			if math.Abs(rawPPM) < 25000 {
+				if !m.hasClockEMA || m.lastNominalHz != nominalRate {
+					m.clockEMAPPM = rawPPM
+					m.lastNominalHz = nominalRate
+					m.hasClockEMA = true
+					m.clockStable = true
+				} else {
+					m.clockStable = math.Abs(rawPPM-m.clockEMAPPM) < 8.0
+					m.clockEMAPPM = 0.35*rawPPM + 0.65*m.clockEMAPPM
+				}
+				driftPPM = math.Round(m.clockEMAPPM*10) / 10
+				clockStable = m.clockStable
+			}
+		}
 	}
 
 	snap := m.baseSnapshotLocked(true, speed)
@@ -209,6 +260,10 @@ func (m *USBHealthMonitor) Sample(cardIndex int, alsaRunning bool) USBHealthSnap
 	snap.HubPower = hubPower
 	snap.URBTotal = urbNum
 	snap.URBsPerSec = m.urbsPerSec
+	snap.FeedbackHz = math.Round(fbHz*100) / 100
+	snap.ClockDriftPPM = driftPPM
+	snap.ClockStable = clockStable
+	snap.ClockSource = clockSource
 	m.mu.Unlock()
 
 	return snap
@@ -314,10 +369,10 @@ func ClassifyKernelUSBLine(line string, alsaRunning bool) (kind, summary string)
 	return "", ""
 }
 
-func parseStream0USBInfo(stream0Path string) (pktInterval, syncMode string) {
+func parseStream0USBInfo(stream0Path string, nominalRate int) (pktInterval, syncMode string, momentaryHz float64) {
 	raw, err := os.ReadFile(stream0Path)
 	if err != nil {
-		return "", ""
+		return "", "", 0
 	}
 	var syncEP string
 	for _, line := range strings.Split(string(raw), "\n") {
@@ -341,11 +396,51 @@ func parseStream0USBInfo(stream0Path string) (pktInterval, syncMode string) {
 				syncEP = fields[0]
 			}
 		}
+		if momentaryHz == 0 && strings.HasPrefix(trimmed, "Momentary freq =") {
+			momentaryHz = parseMomentaryFreqLine(trimmed, nominalRate)
+		}
 	}
 	if syncMode == "ASYNC" && syncEP != "" {
 		syncMode = fmt.Sprintf("ASYNC (%s)", syncEP)
 	}
-	return pktInterval, syncMode
+	return pktInterval, syncMode, momentaryHz
+}
+
+// parseMomentaryFreqLine extracts sub-Hz crystal frequency from snd-usb-audio's Q16.16 feedback line:
+// e.g. "Momentary freq = 48000 Hz (0x6.0002)" or "Momentary freq = 44100 Hz (0x2c.199a)".
+func parseMomentaryFreqLine(trimmed string, nominalRate int) float64 {
+	rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "Momentary freq ="))
+	fields := strings.Fields(rest)
+	var intHz int
+	if len(fields) > 0 {
+		intHz, _ = strconv.Atoi(fields[0])
+	}
+	ref := float64(nominalRate)
+	if ref <= 0 {
+		ref = float64(intHz)
+	}
+
+	lp := strings.Index(rest, "(0x")
+	rp := strings.IndexByte(rest, ')')
+	if lp >= 0 && rp > lp+3 {
+		hexPart := rest[lp+3 : rp]
+		if dot := strings.IndexByte(hexPart, '.'); dot > 0 {
+			hi, err1 := strconv.ParseUint(hexPart[:dot], 16, 32)
+			lo, err2 := strconv.ParseUint(hexPart[dot+1:], 16, 32)
+			if err1 == nil && err2 == nil {
+				q16 := float64(hi) + float64(lo)/65536.0
+				// USB 2.0 High-Speed (8000 microframes/sec, 125 us interval)
+				if hs := q16 * 8000.0; ref > 0 && math.Abs(hs-ref)/ref < 0.05 {
+					return hs
+				}
+				// USB Full-Speed or 1 ms normalized Q16.16 (1000 frames/sec)
+				if fs := q16 * 1000.0; ref > 0 && math.Abs(fs-ref)/ref < 0.05 {
+					return fs
+				}
+			}
+		}
+	}
+	return float64(intHz)
 }
 
 func formatUSBSpeed(mbps int) string {

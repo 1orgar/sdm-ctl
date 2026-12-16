@@ -473,3 +473,74 @@ func TestRunComplianceSuiteAgainstReferenceServer(t *testing.T) {
 		}
 	}
 }
+
+func TestPIPacerConvergenceAndSubNanosecondCarry(t *testing.T) {
+	p := newPIPacer()
+
+	// 1. Sub-nanosecond fractional carry accuracy over 100,000 DSD512 packets (168 / 705600 = 238095.238095... ns).
+	nominal := 168.0 * 1e9 / 705600.0
+	var sumNs int64
+	for i := 0; i < 100000; i++ {
+		sumNs += p.NextStepNs(nominal)
+	}
+	expectedNs := int64(nominal*100000.0 + 0.5)
+	diff := sumNs - expectedNs
+	if diff < -1 || diff > 1 {
+		t.Fatalf("sub-nanosecond carry drifted by %d ns over 100k packets (got %d, want %d)", diff, sumNs, expectedNs)
+	}
+
+	// 2. Buffer below target (480‰ vs 600‰) -> positive ppm boost => shorter stepNs.
+	now := time.Now()
+	adjFast := p.ObserveBeacon(480, false, now)
+	if adjFast <= 0 || p.NextStepNs(1_000_000) >= 1_000_000 {
+		t.Fatalf("expected positive ppm acceleration when fill=480‰, got adj=%f", adjFast)
+	}
+
+	// 3. Buffer above target (750‰ vs 600‰) -> negative ppm slowdown => longer stepNs.
+	p2 := newPIPacer()
+	adjSlow := p2.ObserveBeacon(750, false, now)
+	if adjSlow >= 0 || p2.NextStepNs(1_000_000) <= 1_000_000 {
+		t.Fatalf("expected negative ppm slowdown when fill=750‰, got adj=%f", adjSlow)
+	}
+}
+
+func TestSDMLinkEndToEndStreamCRC32Proof(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	backend := &mockSDMLinkBackend{doneCh: make(chan struct{})}
+	srv := NewServer("127.0.0.1:0", backend, logger)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("server start failed: %v", err)
+	}
+
+	rawAudio := make([]byte, 1344*16)
+	for i := range rawAudio {
+		rawAudio[i] = byte((i*17 + 5) & 0xFF)
+	}
+
+	target := "127.0.0.1:" + strconv.Itoa(srv.Port())
+	err := SendFrames(ctx, SendOptions{
+		TargetAddr:  target,
+		EnableCRC32: true,
+		UseUDPIso:   true,
+		DisablePace: true,
+	}, SessionHeader{
+		Version:      ProtoVersion,
+		Flags:        FlagCRC32 | FlagStreamCRC | FlagUDPIso,
+		Format:       WireFmtS32LE,
+		Channels:     2,
+		SampleRate:   96000,
+		PeriodFrames: 168,
+		StreamName:   "e2e-crc32-proof",
+	}, player.FmtS32LE, nil, bytes.NewReader(rawAudio))
+	if err != nil {
+		t.Fatalf("SendFrames with E2E StreamCRC32 failed: %v", err)
+	}
+
+	<-backend.doneCh
+	if !bytes.Equal(backend.received.Bytes(), rawAudio) {
+		t.Fatalf("payload mismatch: got %d bytes, want %d", backend.received.Len(), len(rawAudio))
+	}
+}

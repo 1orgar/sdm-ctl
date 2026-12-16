@@ -25,24 +25,27 @@ type RTStatus struct {
 	PinnedEthIRQs int    `json:"pinned_eth_irqs"`
 	PinnedUSBIRQs int    `json:"pinned_usb_irqs"`
 	Governor      string `json:"governor"`
+	MemLocked     bool   `json:"mem_locked"`
 	Note          string `json:"note,omitempty"`
 }
 
 // ScopeSnapshot is the real-time determinism & USB/kernel health payload sent via SSE.
 type ScopeSnapshot struct {
-	RT                 RTStatus `json:"rt"`
-	Active             bool     `json:"active"`
-	Samples            uint64   `json:"samples"`
-	LastWriteUs        int64    `json:"last_write_us"`
-	LastJitterUs       int64    `json:"last_jitter_us"`
-	P50Us              int64    `json:"p50_us"`
-	P95Us              int64    `json:"p95_us"`
-	P99Us              int64    `json:"p99_us"`
-	MaxUs              int64    `json:"max_us"`
-	MaxReadWaitUs      int64    `json:"max_read_wait_us"`
-	VolCtxSwPerSec     int64    `json:"vol_ctx_per_sec"`
-	InvolCtxSwPerSec   int64    `json:"invol_ctx_per_sec"`
-	CPUTempC           float64  `json:"cpu_temp_c"`
+	RT               RTStatus `json:"rt"`
+	Active           bool     `json:"active"`
+	Samples          uint64   `json:"samples"`
+	LastWriteUs      int64    `json:"last_write_us"`
+	LastJitterUs     int64    `json:"last_jitter_us"`
+	P50Us            int64    `json:"p50_us"`
+	P95Us            int64    `json:"p95_us"`
+	P99Us            int64    `json:"p99_us"`
+	MaxUs            int64    `json:"max_us"`
+	MaxReadWaitUs    int64    `json:"max_read_wait_us"`
+	VolCtxSwPerSec   int64    `json:"vol_ctx_per_sec"`
+	InvolCtxSwPerSec int64    `json:"invol_ctx_per_sec"`
+	MinFltPerSec     int64    `json:"min_flt_per_sec"`
+	MajFlt           uint64   `json:"maj_flt"`
+	CPUTempC         float64  `json:"cpu_temp_c"`
 	CPUFreqMHz         int      `json:"cpu_freq_mhz"`
 	NetRxDropped       uint64   `json:"net_rx_dropped"`
 	NetRxErrors        uint64   `json:"net_rx_errors"`
@@ -72,6 +75,9 @@ type DeterminismScope struct {
 	lastInvolCtx   int64
 	volPerSec      int64
 	involPerSec    int64
+	lastMinFlt     uint64
+	minFltPerSec   int64
+	lastMajFlt     uint64
 
 	lastNetDrop uint64
 	lastNetErr  uint64
@@ -112,12 +118,20 @@ func (s *DeterminismScope) SetSystemIRQStatus(ethIRQs, usbIRQs int, governor str
 	}
 }
 
+// SetMemLocked records whether mlockall(MCL_CURRENT|MCL_FUTURE) succeeded at startup (H9).
+func (s *DeterminismScope) SetMemLocked(locked bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rtStatus.MemLocked = locked
+}
+
 // SetThreadRTStatus records the active ALSA audio thread's RT scheduling parameters.
 func (s *DeterminismScope) SetThreadRTStatus(st RTStatus) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st.PinnedEthIRQs = s.rtStatus.PinnedEthIRQs
 	st.PinnedUSBIRQs = s.rtStatus.PinnedUSBIRQs
+	st.MemLocked = s.rtStatus.MemLocked
 	if st.Governor == "" {
 		st.Governor = s.rtStatus.Governor
 	}
@@ -250,6 +264,7 @@ func (s *DeterminismScope) Snapshot() ScopeSnapshot {
 	prevTime := s.lastSampleTime
 	prevVol := s.lastVolCtx
 	prevInvol := s.lastInvolCtx
+	prevMinFlt := s.lastMinFlt
 	s.mu.Unlock()
 
 	if count > 0 {
@@ -264,6 +279,7 @@ func (s *DeterminismScope) Snapshot() ScopeSnapshot {
 	snap.CPUFreqMHz = readCPUFreqMHz(core)
 	snap.NetRxDropped, snap.NetRxErrors = readNetRxErrors()
 
+	minFlt, majFlt, fltOK := readThreadPageFaults(tid)
 	vol, invol, ok := readThreadCtxSwitches(tid)
 	now := time.Now()
 	if ok {
@@ -273,18 +289,29 @@ func (s *DeterminismScope) Snapshot() ScopeSnapshot {
 			if dt >= 0.1 {
 				s.volPerSec = int64(float64(vol-prevVol) / dt)
 				s.involPerSec = int64(float64(invol-prevInvol) / dt)
+				if fltOK && minFlt >= prevMinFlt {
+					s.minFltPerSec = int64(float64(minFlt-prevMinFlt) / dt)
+				}
 			}
 		}
 		s.lastSampleTime = now
 		s.lastVolCtx = vol
 		s.lastInvolCtx = invol
+		if fltOK {
+			s.lastMinFlt = minFlt
+			s.lastMajFlt = majFlt
+		}
 		snap.VolCtxSwPerSec = s.volPerSec
 		snap.InvolCtxSwPerSec = s.involPerSec
+		snap.MinFltPerSec = s.minFltPerSec
+		snap.MajFlt = s.lastMajFlt
 		s.mu.Unlock()
 	} else {
 		s.mu.Lock()
 		snap.VolCtxSwPerSec = s.volPerSec
 		snap.InvolCtxSwPerSec = s.involPerSec
+		snap.MinFltPerSec = s.minFltPerSec
+		snap.MajFlt = s.lastMajFlt
 		s.mu.Unlock()
 	}
 
@@ -368,6 +395,34 @@ func readThreadCtxSwitches(tid int) (vol, invol int64, ok bool) {
 		}
 	}
 	return vol, invol, found
+}
+
+func readThreadPageFaults(tid int) (minFlt, majFlt uint64, ok bool) {
+	path := "/proc/self/stat"
+	if tid > 0 {
+		path = fmt.Sprintf("/proc/self/task/%d/stat", tid)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return 0, 0, false
+	}
+	// /proc/[pid]/stat field 2 is (comm) which may contain spaces; anchor right after final ')'.
+	s := string(raw)
+	rparen := strings.LastIndexByte(s, ')')
+	if rparen < 0 || rparen+2 >= len(s) {
+		return 0, 0, false
+	}
+	// Fields after ") ": [0]=state(3), [1]=ppid(4), ..., [7]=minflt(10), [8]=cminflt(11), [9]=majflt(12)
+	fields := strings.Fields(s[rparen+2:])
+	if len(fields) < 10 {
+		return 0, 0, false
+	}
+	minFlt, err1 := strconv.ParseUint(fields[7], 10, 64)
+	majFlt, err2 := strconv.ParseUint(fields[9], 10, 64)
+	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	return minFlt, majFlt, true
 }
 
 func readNetRxErrors() (dropped, errs uint64) {

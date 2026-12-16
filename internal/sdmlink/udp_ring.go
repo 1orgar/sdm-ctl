@@ -250,6 +250,12 @@ func (r *udpReorderRing) Stats() (nextSeq, retrans, subst uint64) {
 	return nextSeq, r.retransmitted, r.substituted
 }
 
+func (r *udpReorderRing) BufferedCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.buffered
+}
+
 func (r *udpReorderRing) wake() {
 	select {
 	case r.notifyCh <- struct{}{}:

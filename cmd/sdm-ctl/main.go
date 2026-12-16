@@ -100,7 +100,11 @@ func main() {
 			logger.Error("SDM-Link send failed", "err", err)
 			os.Exit(1)
 		}
-		logger.Info("SDM-Link stream finished cleanly")
+		if cfg.SDMCRC {
+			logger.Info("SDM-Link stream finished & Bit-Perfect E2E CRC32 verified")
+		} else {
+			logger.Info("SDM-Link stream finished cleanly")
+		}
 		os.Exit(0)
 	}
 
@@ -130,8 +134,10 @@ func main() {
 		directPlayer,
 	)
 
-	// Automatically isolate Ethernet & USB IRQs away from the dedicated RT audio core on Linux SBCs.
+	// Automatically lock process pages in physical RAM (H9) and isolate Ethernet & USB IRQs away from the RT audio core.
 	if !cfg.DryRun {
+		memLocked := rt.LockProcessMemory(logger)
+		svc.Scope().SetMemLocked(memLocked)
 		ethIRQs, usbIRQs, gov := rt.OptimizeSystemIRQs(logger)
 		svc.Scope().SetSystemIRQStatus(ethIRQs, usbIRQs, gov)
 	}

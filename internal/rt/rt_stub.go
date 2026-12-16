@@ -23,3 +23,8 @@ func ApplyAudioThreadRT(_ *slog.Logger) RTStatus {
 func OptimizeSystemIRQs(_ *slog.Logger) (ethPinned, usbPinned int, governor string) {
 	return 0, 0, "n/a"
 }
+
+// LockProcessMemory is a no-op stub on non-Linux hosts.
+func LockProcessMemory(_ *slog.Logger) bool {
+	return false
+}

@@ -2,9 +2,13 @@ package player
 
 import (
 	"bufio"
+	"bytes"
+	"crypto/md5"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"math"
 	"math/bits"
@@ -877,12 +881,31 @@ func NewFLACFrameSource(info StreamInfo, outFmt uint32) (FrameSource, error) {
 	if info.flacStream == nil {
 		return nil, errors.New("missing parsed FLAC stream")
 	}
+	var (
+		md5Hasher hash.Hash
+		expectMD5 [16]byte
+	)
+	if si := info.flacStream.Info; si != nil && len(si.MD5sum) == 16 {
+		nonZero := false
+		for _, b := range si.MD5sum {
+			if b != 0 {
+				nonZero = true
+				break
+			}
+		}
+		if nonZero && (info.BitDepth == 16 || info.BitDepth == 24 || info.BitDepth == 32) {
+			expectMD5 = si.MD5sum
+			md5Hasher = md5.New()
+		}
+	}
 	return &flacFrameSource{
-		stream:   info.flacStream,
-		channels: info.Channels,
-		rate:     info.SampleRate,
-		bps:      info.BitDepth,
-		outFmt:   outFmt,
+		stream:    info.flacStream,
+		channels:  info.Channels,
+		rate:      info.SampleRate,
+		bps:       info.BitDepth,
+		outFmt:    outFmt,
+		md5Hasher: md5Hasher,
+		expectMD5: expectMD5,
 	}, nil
 }
 
@@ -893,9 +916,23 @@ type flacFrameSource struct {
 	bps      int
 	outFmt   uint32
 
+	md5Hasher  hash.Hash
+	expectMD5  [16]byte
+	md5Scratch []byte
+
 	// Buffered decoded samples from the latest FLAC block (interleaved ALSA bytes).
 	pending []byte
 	pos     int
+}
+
+// VerifyMD5 compares the decoded FLAC PCM stream against STREAMINFO's mastering 128-bit MD5 signature (H16).
+func (f *flacFrameSource) VerifyMD5() (hasMD5 bool, matched bool, expectedHex string) {
+	if f.md5Hasher == nil {
+		return false, false, ""
+	}
+	sum := f.md5Hasher.Sum(nil)
+	expectedHex = hex.EncodeToString(f.expectMD5[:])
+	return true, bytes.Equal(sum, f.expectMD5[:]), expectedHex
 }
 
 func (f *flacFrameSource) SeekTo(targetSec float64) (float64, error) {
@@ -907,6 +944,7 @@ func (f *flacFrameSource) SeekTo(targetSec float64) (float64, error) {
 	if err != nil {
 		return 0, err
 	}
+	f.md5Hasher = nil // mid-stream seek invalidates full-file MD5 check
 	f.pending = f.pending[:0]
 	f.pos = 0
 	return float64(actual) / float64(f.rate), nil
@@ -991,6 +1029,37 @@ func (f *flacFrameSource) ReadFrames(dst []byte, maxFrames int) (int, error) {
 			}
 		default:
 			return writtenFrames, fmt.Errorf("unsupported FLAC ALSA output format %s", FormatName(f.outFmt))
+		}
+
+		// Update official FLAC STREAMINFO MD5 over raw interleaved little-endian samples (H16).
+		if f.md5Hasher != nil {
+			inBPS := f.bps / 8
+			if (f.bps == 16 && f.outFmt == FmtS16LE) || (f.bps == 24 && f.outFmt == FmtS24_3LE) || (f.bps == 32 && f.outFmt == FmtS32LE) {
+				_, _ = f.md5Hasher.Write(f.pending)
+			} else if inBPS >= 2 && inBPS <= 4 {
+				needMD5 := blockFrames * f.channels * inBPS
+				if cap(f.md5Scratch) < needMD5 {
+					f.md5Scratch = make([]byte, needMD5)
+				} else {
+					f.md5Scratch = f.md5Scratch[:needMD5]
+				}
+				off := 0
+				for i := 0; i < blockFrames; i++ {
+					for c := 0; c < f.channels; c++ {
+						u := uint32(fr.Subframes[c].Samples[i])
+						f.md5Scratch[off] = byte(u)
+						f.md5Scratch[off+1] = byte(u >> 8)
+						if inBPS >= 3 {
+							f.md5Scratch[off+2] = byte(u >> 16)
+						}
+						if inBPS == 4 {
+							f.md5Scratch[off+3] = byte(u >> 24)
+						}
+						off += inBPS
+					}
+				}
+				_, _ = f.md5Hasher.Write(f.md5Scratch)
+			}
 		}
 	}
 

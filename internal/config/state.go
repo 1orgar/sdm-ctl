@@ -21,11 +21,13 @@ type PersistedState struct {
 	FriendlyName   string `json:"friendly_name,omitempty"`
 	LMSServer      string `json:"lms_server,omitempty"`
 
-	// Purist Hardware & Appliance settings (H2, H3, H4, H6).
+	// Purist Hardware & Appliance settings (H2, H3, H4, H6, H11, H15).
 	DarkGate      *bool `json:"dark_gate,omitempty"`
 	ZeroDiskWrite *bool `json:"zero_disk_write,omitempty"`
 	GCFreeze      *bool `json:"gc_freeze,omitempty"`
 	ClockHoldSec  *int  `json:"clock_hold_sec,omitempty"`
+	QuietPHY      *bool `json:"quiet_phy,omitempty"`
+	AltsetGuard   *bool `json:"altset_guard,omitempty"`
 }
 
 // StorageStatus exposes Zero-Disk-Write & Read-Only RootFS appliance telemetry.

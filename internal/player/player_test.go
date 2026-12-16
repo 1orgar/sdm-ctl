@@ -319,3 +319,45 @@ func TestFillClicklessSilenceDoPAndDSD(t *testing.T) {
 		t.Fatalf("unexpected DoP zero-DC silence frame pattern: % x", dop)
 	}
 }
+
+func TestMicroSliceQuantumAndBitProofWithAltsetGuard(t *testing.T) {
+	// H12: Micro-slice quantum must be ~1ms and strictly even.
+	if q := ComputeMicroSliceFrames(48000, 2400); q != 48 {
+		t.Fatalf("ComputeMicroSliceFrames(48000) = %d, want 48", q)
+	}
+	if q := ComputeMicroSliceFrames(705600, 8192); q%2 != 0 || q < 700 || q > 710 {
+		t.Fatalf("ComputeMicroSliceFrames(705600 DSD512) = %d, want ~706 even", q)
+	}
+
+	// H15 + H16: AltsetGuard injects out-of-band silence on DSD/PCM switch WITHOUT corrupting Bit-Perfect CRC32 proof!
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	pl := New(logger)
+	pl.SetAltsetGuard(true)
+	defer pl.Stop()
+
+	pl.openSinkFn = func(cfg SinkConfig) (AudioSink, error) {
+		return &recordingSink{cfg: cfg, frameBytes: BytesPerSample(cfg.Format) * cfg.Channels}, nil
+	}
+
+	wav := makeTestWAV(48000, 960)
+	opts := PlayOptions{
+		CardIndex:    1,
+		DSDMode:      "native",
+		BufferPreset: BufferPresetBalanced,
+		IOMode:       IOModeMMAPSlice,
+		DACFormats:   []string{"S16_LE", "S32_LE", "DSD_U32_BE"},
+	}
+
+	done := make(chan struct{})
+	if err := pl.PlayContainerStream(opts, "slimproto", "BitProof WAV", io.NopCloser(bytes.NewReader(wav)), "audio/wav", int64(len(wav)), func(error) {
+		close(done)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+
+	st := pl.Status()
+	if st.BitProof.State != "verified" || st.BitProof.VerifiedFrames != 960 || st.BitProof.VerifiedTracks != 1 {
+		t.Fatalf("expected BitProof verified (960 frames, 1 track), got %+v", st.BitProof)
+	}
+}

@@ -77,18 +77,57 @@ func TestDarkGateEngageAndRestore(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dacPower, "control"), []byte("auto\n"), 0o644)
 	_ = os.Symlink(dacIface, filepath.Join(soundCardDir, "device"))
 
-	// Mock VM dirty_writeback_centisecs
+	// Mock VM dirty_writeback_centisecs & stat_interval (H2 + H10)
 	vmDir := filepath.Join(procRoot, "sys", "vm")
 	_ = os.MkdirAll(vmDir, 0o755)
 	wbFile := filepath.Join(vmDir, "dirty_writeback_centisecs")
 	_ = os.WriteFile(wbFile, []byte("500\n"), 0o644)
+	statIntFile := filepath.Join(vmDir, "stat_interval")
+	_ = os.WriteFile(statIntFile, []byte("1\n"), 0o644)
 
-	gate := newDarkGateWithRoots(sysRoot, procRoot, true, false, nil)
+	// Mock /dev/cpu_dma_latency & cpuidle/state1 (H9)
+	dmaLatFile := filepath.Join(tmp, "cpu_dma_latency")
+	_ = os.WriteFile(dmaLatFile, []byte("9999"), 0o644)
+	s0Dir := filepath.Join(sysRoot, "devices", "system", "cpu", "cpu3", "cpuidle", "state0")
+	s1Dir := filepath.Join(sysRoot, "devices", "system", "cpu", "cpu3", "cpuidle", "state1")
+	_ = os.MkdirAll(s0Dir, 0o755)
+	_ = os.MkdirAll(s1Dir, 0o755)
+	_ = os.WriteFile(filepath.Join(s0Dir, "disable"), []byte("0\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(s1Dir, "disable"), []byte("0\n"), 0o644)
+
+	// Mock workqueue/cpumask & eth0 RPS rps_cpus (H10)
+	wqDir := filepath.Join(sysRoot, "devices", "virtual", "workqueue")
+	rpsDir := filepath.Join(sysRoot, "class", "net", "eth0", "queues", "rx-0")
+	_ = os.MkdirAll(wqDir, 0o755)
+	_ = os.MkdirAll(rpsDir, 0o755)
+	_ = os.WriteFile(filepath.Join(wqDir, "cpumask"), []byte("f\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(rpsDir, "rps_cpus"), []byte("f\n"), 0o644)
+
+	gate := newDarkGateWithRoots(sysRoot, procRoot, dmaLatFile, 4, 3, true, false, nil)
 	gate.SetStreaming(true, 1)
 
 	st := gate.Status()
 	if !st.Active || st.LEDsBlanked != 1 || st.USBPortsLocked != 2 || !st.WritebackDeferred {
 		t.Fatalf("unexpected DarkGate active status: %+v", st)
+	}
+	if !st.CStateLocked || !st.CoreShielded || st.ShieldedQueues != 1 {
+		t.Fatalf("expected CStateLocked & CoreShielded, got %+v", st)
+	}
+	rawDMA, _ := os.ReadFile(dmaLatFile)
+	if len(rawDMA) < 4 || rawDMA[0] != 0 || rawDMA[1] != 0 || rawDMA[2] != 0 || rawDMA[3] != 0 {
+		t.Fatalf("expected int32(0) written to cpu_dma_latency, got %v", rawDMA)
+	}
+	if got := readTrimFile(filepath.Join(s1Dir, "disable")); got != "1" {
+		t.Fatalf("expected cpuidle state1 disable=1, got %q", got)
+	}
+	if got := readTrimFile(filepath.Join(wqDir, "cpumask")); got != "7" {
+		t.Fatalf("expected workqueue cpumask=7 (evicted cpu3), got %q", got)
+	}
+	if got := readTrimFile(filepath.Join(rpsDir, "rps_cpus")); got != "7" {
+		t.Fatalf("expected rps_cpus=7 (evicted cpu3), got %q", got)
+	}
+	if got := readTrimFile(statIntFile); got != "120" {
+		t.Fatalf("expected vm.stat_interval=120, got %q", got)
 	}
 
 	if got := readTrimFile(filepath.Join(ledDir, "trigger")); got != "none" {
@@ -117,6 +156,18 @@ func TestDarkGateEngageAndRestore(t *testing.T) {
 	}
 	if got := readTrimFile(wbFile); got != "500" {
 		t.Fatalf("expected restored dirty_writeback_centisecs=500, got %q", got)
+	}
+	if got := readTrimFile(filepath.Join(s1Dir, "disable")); got != "0" {
+		t.Fatalf("expected restored cpuidle state1 disable=0, got %q", got)
+	}
+	if got := readTrimFile(filepath.Join(wqDir, "cpumask")); got != "f" {
+		t.Fatalf("expected restored workqueue cpumask=f, got %q", got)
+	}
+	if got := readTrimFile(filepath.Join(rpsDir, "rps_cpus")); got != "f" {
+		t.Fatalf("expected restored rps_cpus=f, got %q", got)
+	}
+	if got := readTrimFile(statIntFile); got != "1" {
+		t.Fatalf("expected restored vm.stat_interval=1, got %q", got)
 	}
 }
 
@@ -180,6 +231,9 @@ func TestUSBHealthMonitorSysfsAndKernelClassification(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(usbHub, "power", "control"), []byte("on\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(cardProcDir, "stream0"), []byte(`Playback:
   Status: Running
+    Interface = 1
+    Altset = 1
+    Momentary freq = 48000 Hz (0x6.0002)
   Interface 1
     Altset 1
     Format: S32_LE
@@ -189,9 +243,13 @@ func TestUSBHealthMonitorSysfsAndKernelClassification(t *testing.T) {
 `), 0o644)
 
 	mon := newUSBHealthMonitorWithRoots(sysRoot, procAsound)
-	s1 := mon.Sample(1, true)
+	s1 := mon.SampleWithClock(1, true, 48000, 0)
 	if !s1.Attached || s1.Status != "healthy" || s1.SpeedMbps != 480 || s1.VIDPID != "152a:85dd" {
 		t.Fatalf("unexpected USB snapshot: %+v", s1)
+	}
+	// 0x6.0002 * 8000 = (6 + 2/65536)*8000 = 48000.24414 Hz -> +5.1 ppm
+	if s1.ClockSource != "UAC2-0x81" || !s1.ClockStable || s1.ClockDriftPPM < 4.5 || s1.ClockDriftPPM > 5.6 {
+		t.Fatalf("expected UAC2-0x81 +5.1 ppm crystal drift, got %+v", s1)
 	}
 	if s1.PacketInterval != "125 us" || !strings.HasPrefix(s1.SyncMode, "ASYNC") {
 		t.Fatalf("unexpected stream0 parse: interval=%q sync=%q", s1.PacketInterval, s1.SyncMode)

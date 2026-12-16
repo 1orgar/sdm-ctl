@@ -25,11 +25,13 @@ const (
 	FlagCRC32     uint8 = 1 << 2 // 0x04: packets carry IEEE CRC32 checksum
 	FlagUDPIso    uint8 = 1 << 3 // 0x08: use Isochronous MTU-locked UDP data plane + 50ms SACK / NACK ARQ
 	FlagClockHold uint8 = 1 << 4 // 0x10: keep ALSA DAC clock locked with clickless silence (0x69 DSD / 0x00 PCM) during pauses/transitions
+	FlagStreamCRC uint8 = 1 << 5 // 0x20: negotiate end-to-end StreamCRC32 bit-perfect verification against ALSA DMA (H16)
 
 	// In-Band Control Opcodes carried in PacketHeader.CRC32 when PacketHeader.PayloadLen == 0
 	CtrlMagicEOS      uint32 = 0x00000000 // Graceful End-of-Stream (close session)
 	CtrlMagicReconfig uint32 = 0x53444D52 // "SDMR": In-Band Reconfigure / Next Track (followed immediately by a new SessionHeader on TCP)
 	CtrlMagicHold     uint32 = 0x53444D48 // "SDMH": Enter Clock-Hold pause (feed 0x69/0x00 silence up to ClockHoldMs without dropping DAC PLL)
+	CtrlMagicVerify   uint32 = 0x53444D56 // "SDMV": End-to-End StreamCRC32 check (followed immediately by 4-byte BigEndian StreamCRC32 on TCP)
 
 	// Wire audio formats (SessionHeader.Format, offset 6..7)
 	WireFmtS16LE    uint16 = 0
@@ -39,12 +41,14 @@ const (
 	WireFmtDSDU32LE uint16 = 4
 
 	// ACK status flags (AckPacket.StatusFlags, offset 10..11)
-	AckOK       uint16 = 1 << 0 // 0x0001: session/stream healthy
-	AckXRUN     uint16 = 1 << 1 // 0x0002: ALSA buffer underrun occurred
-	AckRejected uint16 = 1 << 2 // 0x0004: session rejected by endpoint
-	AckUDPIso   uint16 = 1 << 3 // 0x0008: confirms Isochronous UDP mode (handshake AckSeq packs SessionID<<16 | UDPPort)
-	AckNACK     uint16 = 1 << 4 // 0x0010: selective ARQ retransmit request (AckSeq=firstMissingSeq, BufferFillPermille=count)
-	AckGapless  uint16 = 1 << 5 // 0x0020: confirms In-Band SDMR reused open ALSA sink without DAC clock unlock
+	AckOK        uint16 = 1 << 0 // 0x0001: session/stream healthy
+	AckXRUN      uint16 = 1 << 1 // 0x0002: ALSA buffer underrun occurred
+	AckRejected  uint16 = 1 << 2 // 0x0004: session rejected by endpoint
+	AckUDPIso    uint16 = 1 << 3 // 0x0008: confirms Isochronous UDP mode (handshake AckSeq packs SessionID<<16 | UDPPort)
+	AckNACK      uint16 = 1 << 4 // 0x0010: selective ARQ retransmit request (AckSeq=firstMissingSeq, BufferFillPermille=count)
+	AckGapless   uint16 = 1 << 5 // 0x0020: confirms In-Band SDMR reused open ALSA sink without DAC clock unlock
+	AckStreamCRC uint16 = 1 << 6 // 0x0040: confirms endpoint supports CtrlMagicVerify ("SDMV") end-to-end ALSA DMA CRC32 proof
+	AckVerified  uint16 = 1 << 7 // 0x0080: response to "SDMV" (AckSeq=endpointDMACRC32, BufferFillPermille=1 if bit-exact match)
 
 	// UDP datagram flags (UDPPacketHeader.Flags, offset 10..11)
 	UDPFlagRetransmit uint16 = 1 << 0 // 0x0001: retransmitted datagram in response to AckNACK
@@ -314,6 +318,17 @@ func WriteControlPacket(w io.Writer, seq uint32, ctrlMagic uint32) error {
 	binary.BigEndian.PutUint32(hdr[4:8], 0)
 	binary.BigEndian.PutUint32(hdr[8:12], ctrlMagic)
 	_, err := w.Write(hdr[:])
+	return err
+}
+
+// WriteVerifyPacket writes a 12-byte "SDMV" control header followed atomically by the 4-byte BigEndian StreamCRC32 (H16).
+func WriteVerifyPacket(w io.Writer, seq uint32, streamCRC32 uint32) error {
+	var pkt [16]byte
+	binary.BigEndian.PutUint32(pkt[0:4], seq)
+	binary.BigEndian.PutUint32(pkt[4:8], 0)
+	binary.BigEndian.PutUint32(pkt[8:12], CtrlMagicVerify)
+	binary.BigEndian.PutUint32(pkt[12:16], streamCRC32)
+	_, err := w.Write(pkt[:])
 	return err
 }
 

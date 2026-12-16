@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"runtime"
 	"strings"
@@ -31,11 +33,13 @@ type Status struct {
 	IOMode     string  `json:"io_mode,omitempty"` // "rw" or "mmap"
 	Elapsed         float64 `json:"elapsed"`
 	Duration        float64 `json:"duration"`
-	ClockHold       bool    `json:"clock_hold,omitempty"`
-	ClockHoldRemMs  int     `json:"clock_hold_rem_ms,omitempty"`
-	ClockHoldFormat string  `json:"clock_hold_format,omitempty"`
-	ClockHoldRate   int     `json:"clock_hold_rate,omitempty"`
-	Error           string  `json:"error,omitempty"`
+	ClockHold       bool           `json:"clock_hold,omitempty"`
+	ClockHoldRemMs  int            `json:"clock_hold_rem_ms,omitempty"`
+	ClockHoldFormat string         `json:"clock_hold_format,omitempty"`
+	ClockHoldRate   int            `json:"clock_hold_rate,omitempty"`
+	AltsetGuards    uint64         `json:"altset_guards"`
+	BitProof        BitProofStatus `json:"bit_proof"`
+	Error           string         `json:"error,omitempty"`
 }
 
 // PlayOptions configures hardware output parameters for a playback session.
@@ -81,9 +85,16 @@ type Player struct {
 	pauseCond    *sync.Cond
 	paused       bool
 	clockHoldDur time.Duration
+	altsetGuard  bool
 
-	warmMu sync.Mutex
-	warm   *warmALSASink
+	warmMu           sync.Mutex
+	warm             *warmALSASink
+	lastHWOutMode    string
+	lastHWRate       int
+	lastHWCloseAt    time.Time
+	altsetGuardCount uint64
+
+	bitProof bitProofTracker
 
 	gateMu          sync.Mutex
 	onPlaybackState func(active bool, cardIndex int)
@@ -102,6 +113,7 @@ type Player struct {
 
 // New constructs a built-in direct ALSA Player.
 func New(logger *slog.Logger) *Player {
+	dialer := &net.Dialer{Timeout: 8 * time.Second}
 	p := &Player{
 		logger:     logger,
 		state:      "stop",
@@ -110,11 +122,71 @@ func New(logger *slog.Logger) *Player {
 			// No total request timeout so live/long HTTP streams never get killed mid-playback.
 			Transport: &http.Transport{
 				ResponseHeaderTimeout: 10 * time.Second,
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					conn, err := dialer.DialContext(ctx, network, addr)
+					if err == nil {
+						rt.ApplyAudioSocketQoS(conn)
+					}
+					return conn, err
+				},
 			},
 		},
 	}
 	p.pauseCond = sync.NewCond(&p.mu)
 	return p
+}
+
+// MeasuredDMARateHz returns the monotonic wall-clock ALSA frame consumption rate (H13 fallback).
+func (p *Player) MeasuredDMARateHz() float64 {
+	_, hz := p.bitProof.snapshot()
+	return hz
+}
+
+// VerifySDMLinkCRC32 verifies the remote SDM-Link sender's pre-network StreamCRC32 against the local ALSA DMA CRC32 (H16).
+func (p *Player) VerifySDMLinkCRC32(expectedCRC uint32, expectedBytes, substituted uint64) (uint32, bool) {
+	return p.bitProof.verifyExternalCRC(expectedCRC, expectedBytes, substituted, 80*time.Millisecond)
+}
+
+func computeExpectedALSAFrames(info StreamInfo, alsaRate int) int64 {
+	if info.DataBytes <= 0 {
+		return -1
+	}
+	if info.IsDSD {
+		// DataBytes across all channels; 1 byte = 8 DSD 1-bit samples per channel.
+		if info.Channels <= 0 {
+			return -1
+		}
+		dsdBitsPerCh := (info.DataBytes / int64(info.Channels)) * 8
+		if info.SampleRate > 0 && alsaRate > 0 {
+			ratio := int64(info.SampleRate / alsaRate)
+			if ratio > 0 && dsdBitsPerCh%ratio == 0 {
+				return dsdBitsPerCh / ratio
+			}
+		}
+		return -1
+	}
+	bps := info.BitDepth / 8
+	if bps <= 0 || info.Channels <= 0 {
+		return -1
+	}
+	inFrames := info.DataBytes / int64(bps*info.Channels)
+	if info.IsDoPInput && alsaRate == info.SampleRate/2 {
+		return inFrames / 2
+	}
+	return inFrames
+}
+
+func (p *Player) finalizeDecodedStreamProof(src FrameSource, info StreamInfo, alsaRate int, ingressCRC uint32) {
+	var (
+		hasMD5      bool
+		md5Matched  bool
+		expectedHex string
+	)
+	if fs, ok := src.(*flacFrameSource); ok {
+		hasMD5, md5Matched, expectedHex = fs.VerifyMD5()
+	}
+	expFrames := computeExpectedALSAFrames(info, alsaRate)
+	p.bitProof.finalizeDecoderTrack("DECODER→DMA CRC32", hasMD5, md5Matched, expectedHex, expFrames, ingressCRC)
 }
 
 // SetScope attaches a DeterminismScope to record ALSA RT thread pinning and DMA write latency.
@@ -503,9 +575,14 @@ func (p *Player) Stop() {
 	p.CloseWarmSink()
 }
 
-// Status returns a snapshot of the built-in player's state, including warm Clock-Hold PLL lock telemetry.
+// Status returns a snapshot of the built-in player's state, including warm Clock-Hold & Bit-Perfect CRC32 proof.
 func (p *Player) Status() Status {
 	holdOn, holdRem, holdFmt, holdRate := p.warmClockHoldStatus()
+	bpSnap, _ := p.bitProof.snapshot()
+
+	p.warmMu.Lock()
+	guards := p.altsetGuardCount
+	p.warmMu.Unlock()
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -527,6 +604,8 @@ func (p *Player) Status() Status {
 		ClockHoldRemMs:  holdRem,
 		ClockHoldFormat: holdFmt,
 		ClockHoldRate:   holdRate,
+		AltsetGuards:    guards,
+		BitProof:        bpSnap,
 		Error:           p.lastErr,
 	}
 }
@@ -710,7 +789,10 @@ func (p *Player) streamOne(ctx context.Context, seekCh chan float64, gs *gapless
 	if chunkFrames <= 0 || chunkFrames > 32768 {
 		chunkFrames = 4096
 	}
-	buf := p.dmaBufIn(chunkFrames * gs.sink.FrameBytes())
+	frameBytes := gs.sink.FrameBytes()
+	buf := p.dmaBufIn(chunkFrames * frameBytes)
+	p.bitProof.beginTrack("DECODER→DMA CRC32", alsaRate, startSec)
+	var ingressCRC uint32
 
 	for {
 		if ctx.Err() != nil {
@@ -721,6 +803,7 @@ func (p *Player) streamOne(ctx context.Context, seekCh chan float64, gs *gapless
 		select {
 		case targetSec := <-seekCh:
 			_ = gs.sink.Drop()
+			p.bitProof.markSeeked()
 			actualSec, seekErr := src.SeekTo(targetSec)
 			if seekErr != nil {
 				p.logger.Warn("seek failed", "target_sec", targetSec, "err", seekErr)
@@ -744,13 +827,16 @@ func (p *Player) streamOne(ctx context.Context, seekCh chan float64, gs *gapless
 		frames, readErr := src.ReadFrames(buf, chunkFrames)
 		readWait := time.Since(tRead)
 		if frames > 0 {
+			dmaSlice := buf[:frames*frameBytes]
+			ingressCRC = crc32.Update(ingressCRC, crc32.IEEETable, dmaSlice)
 			tWrite := time.Now()
-			if err := gs.sink.WriteFrames(buf, frames); err != nil {
+			if err := gs.sink.WriteFrames(dmaSlice, frames); err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
 				return err
 			}
+			p.bitProof.recordDMAWrite(dmaSlice, frames)
 			p.recordPeriod(readWait, time.Since(tWrite), frames, alsaRate)
 			totalFrames += uint64(frames)
 			if alsaRate > 0 {
@@ -762,6 +848,7 @@ func (p *Player) streamOne(ctx context.Context, seekCh chan float64, gs *gapless
 
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {
+				p.finalizeDecodedStreamProof(src, info, alsaRate, ingressCRC)
 				// Return without draining/closing so the next track can continue gaplessly.
 				return nil
 			}
@@ -940,7 +1027,10 @@ func (p *Player) playRawPCMLoop(ctx context.Context, done chan struct{}, opts Pl
 	if chunkFrames <= 0 || chunkFrames > 8192 {
 		chunkFrames = 1408 // 4x352 AirPlay packets
 	}
-	buf := p.dmaBufIn(chunkFrames * sink.FrameBytes())
+	frameBytes := sink.FrameBytes()
+	buf := p.dmaBufIn(chunkFrames * frameBytes)
+	p.bitProof.beginTrack("RAOP→DMA CRC32", alsaRate, 0)
+	var ingressCRC uint32
 	var totalFrames uint64
 
 	for {
@@ -951,14 +1041,17 @@ func (p *Player) playRawPCMLoop(ctx context.Context, done chan struct{}, opts Pl
 		frames, readErr := src.ReadFrames(buf, chunkFrames)
 		readWait := time.Since(tRead)
 		if frames > 0 {
+			dmaSlice := buf[:frames*frameBytes]
+			ingressCRC = crc32.Update(ingressCRC, crc32.IEEETable, dmaSlice)
 			tWrite := time.Now()
-			if err := sink.WriteFrames(buf, frames); err != nil {
+			if err := sink.WriteFrames(dmaSlice, frames); err != nil {
 				writeErr = err
 				if ctx.Err() == nil {
 					p.logger.Warn("AirPlay ALSA write error", "err", err)
 				}
 				return
 			}
+			p.bitProof.recordDMAWrite(dmaSlice, frames)
 			p.recordPeriod(readWait, time.Since(tWrite), frames, alsaRate)
 			totalFrames += uint64(frames)
 			if alsaRate > 0 {
@@ -968,6 +1061,9 @@ func (p *Player) playRawPCMLoop(ctx context.Context, done chan struct{}, opts Pl
 			}
 		}
 		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				p.bitProof.finalizeDecoderTrack("RAOP→DMA CRC32", false, false, "", -1, ingressCRC)
+			}
 			return
 		}
 	}
@@ -1047,7 +1143,10 @@ func (p *Player) playContainerLoop(
 	if chunkFrames <= 0 || chunkFrames > 32768 {
 		chunkFrames = 4096
 	}
-	buf := p.dmaBufIn(chunkFrames * sink.FrameBytes())
+	frameBytes := sink.FrameBytes()
+	buf := p.dmaBufIn(chunkFrames * frameBytes)
+	p.bitProof.beginTrack("DECODER→DMA CRC32", alsaRate, 0)
+	var ingressCRC uint32
 	var totalFrames uint64
 
 	for {
@@ -1065,11 +1164,14 @@ func (p *Player) playContainerLoop(
 		frames, readErr := src.ReadFrames(buf, chunkFrames)
 		readWait := time.Since(tRead)
 		if frames > 0 {
+			dmaSlice := buf[:frames*frameBytes]
+			ingressCRC = crc32.Update(ingressCRC, crc32.IEEETable, dmaSlice)
 			tWrite := time.Now()
-			if err := sink.WriteFrames(buf, frames); err != nil {
+			if err := sink.WriteFrames(dmaSlice, frames); err != nil {
 				playErr = err
 				return
 			}
+			p.bitProof.recordDMAWrite(dmaSlice, frames)
 			p.recordPeriod(readWait, time.Since(tWrite), frames, alsaRate)
 			totalFrames += uint64(frames)
 			if alsaRate > 0 {
@@ -1079,7 +1181,9 @@ func (p *Player) playContainerLoop(
 			}
 		}
 		if readErr != nil {
-			if !errors.Is(readErr, io.EOF) {
+			if errors.Is(readErr, io.EOF) {
+				p.finalizeDecodedStreamProof(src, info, alsaRate, ingressCRC)
+			} else {
 				playErr = readErr
 			}
 			return
@@ -1175,6 +1279,7 @@ func (p *Player) playRawFrameLoop(
 		outBuf = p.dmaBufOut(chunkFrames * outFrameBytes)
 	}
 
+	p.bitProof.beginTrack("SDM-LINK E2E CRC32", alsaRate, 0)
 	var totalFrames uint64
 	for {
 		if ctx.Err() != nil {
@@ -1186,7 +1291,8 @@ func (p *Player) playRawFrameLoop(
 		readWait := time.Since(tRead)
 		frames := n / inFrameBytes
 		if frames > 0 {
-			writeSlice := inBuf[:frames*inFrameBytes]
+			rawInSlice := inBuf[:frames*inFrameBytes]
+			writeSlice := rawInSlice
 			if sink.Format() != reqFmt {
 				convertRawFrameBytes(outBuf, inBuf, frames, channels, reqFmt, sink.Format())
 				writeSlice = outBuf[:frames*outFrameBytes]
@@ -1196,6 +1302,8 @@ func (p *Player) playRawFrameLoop(
 				playErr = err
 				return
 			}
+			// Hash pre-widening wire bytes so sender wire StreamCRC32 matches 1-to-1 even if S16_LE widened to S32_LE!
+			p.bitProof.recordDMAWrite(rawInSlice, frames)
 			p.recordPeriod(readWait, time.Since(tWrite), frames, alsaRate)
 			totalFrames += uint64(frames)
 			if alsaRate > 0 {

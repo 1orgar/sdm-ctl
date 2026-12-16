@@ -28,6 +28,7 @@
           <span id="mode-pill" class="mode-pill mode-idle">IDLE</span>
           <span id="profile-tag" class="profile-tag mono">DSD PROFILE: NATIVE DSD</span>
           <span id="rt-hero-tag" class="profile-tag mono accent-green">RT: AUTO-PIN</span>
+          <span id="bitproof-hero-tag" class="profile-tag mono">CRC32: STANDBY</span>
         </div>
         <div class="hero-rate-row">
           <span id="hero-rate-main" class="hero-rate mono">—</span>
@@ -250,32 +251,52 @@
     </div>
   </section>
 
-  <!-- PURIST APPLIANCE & USB ISOCHRONOUS HARDWARE GUARD (H2, H3, H4, H6, H8) -->
+  <!-- PURIST APPLIANCE & USB ISOCHRONOUS HARDWARE GUARD (H2..H16) -->
   <section class="card card-full">
     <div class="card-header">
-      <h2>Purist Hardware Guard &amp; Zero-Write Appliance — USB URB · Dark Gate · Clock-Hold · GC Freeze</h2>
+      <h2>Purist Hardware Guard &amp; Zero-Write Appliance — USB Clock PPM · Core Shield · Quiet-PHY · Bit-Exact Proof</h2>
       <span id="usb-health-pill" class="pipe-state on-upnp">USB: HEALTHY</span>
     </div>
 
     <div class="appliance-grid mono">
-      <!-- H8: USB URB / Isochronous Health -->
+      <!-- H8 + H13: USB URB & UAC2 Async Clock Drift Meter -->
       <div class="appliance-tile">
         <div class="appliance-top">
-          <span class="appliance-title">USB URB &amp; Isochronous Bus</span>
+          <span class="appliance-title">USB URB &amp; UAC2 Clock (ppm)</span>
           <span id="usb-speed-tag" class="accent-cyan">480M HIGH-SPEED</span>
         </div>
         <div id="usb-sync-line" class="appliance-val">ASYNC · 125 us · 0 URB/s</div>
-        <div id="usb-err-line" class="appliance-sub">EMI/CRC: 0 · xHCI ISO: 0 · VBUS: 0</div>
+        <div id="usb-err-line" class="appliance-sub">Clock: — ppm · EMI:0 · ISO:0 · VBUS:0</div>
       </div>
 
-      <!-- H2: Dark-Hardware Gate -->
+      <!-- H2 + H9 + H10: Dark-Hardware Gate + PM QoS C-State + Core Shield -->
       <div class="appliance-tile">
         <div class="appliance-top">
-          <span class="appliance-title">Dark-Hardware Gate</span>
+          <span class="appliance-title">Dark Gate · C-State · Shield</span>
           <button id="btn-dark-gate" class="bp-pill active" type="button">ARMED</button>
         </div>
-        <div id="dark-gate-val" class="appliance-val">LEDs · USB-PM · MMC Writeback</div>
-        <div id="dark-gate-sub" class="appliance-sub">Авто-гашение периферии при ALSA RUNNING</div>
+        <div id="dark-gate-val" class="appliance-val">LEDs · USB-PM · C-State 0µs · RPS</div>
+        <div id="dark-gate-sub" class="appliance-sub">Изоляция CPU #3 (RPS/kworker/vmstat)</div>
+      </div>
+
+      <!-- H11: Quiet-PHY 802.3az EEE + DSCP EF Hardware QoS -->
+      <div class="appliance-tile">
+        <div class="appliance-top">
+          <span class="appliance-title">Quiet-PHY &amp; DSCP EF QoS</span>
+          <button id="btn-quiet-phy" class="bp-pill active" type="button">ARMED</button>
+        </div>
+        <div id="quiet-phy-val" class="appliance-val">802.3az LPI OFF · DSCP EF (0xB8)</div>
+        <div id="quiet-phy-sub" class="appliance-sub">Strict-priority L2/L3 + SO_PRIORITY 6</div>
+      </div>
+
+      <!-- H15 + H16: Bit-Perfect CRC32/MD5 Proof & DSD/PCM Altset Guard -->
+      <div class="appliance-tile">
+        <div class="appliance-top">
+          <span class="appliance-title">Bit-Exact Proof &amp; Altset Guard</span>
+          <button id="btn-altset-guard" class="bp-pill active" type="button">GUARD: ON</button>
+        </div>
+        <div id="bitproof-val" class="appliance-val">CRC32 / MD5: STANDBY</div>
+        <div id="bitproof-sub" class="appliance-sub">15ms 0x69 DSD/PCM шлюз · 0 verified</div>
       </div>
 
       <!-- H6: GC Freeze & Pre-Pinned Arena -->
@@ -393,14 +414,18 @@
             <small class="mono">~500 ms</small>
           </button>
         </div>
-        <div class="segmented" role="group" aria-label="ALSA IO Mode">
+        <div class="segmented segmented-3" role="group" aria-label="ALSA IO Mode">
           <button class="seg-btn seg-io" type="button" data-io="rw">
-            <span>RW_INTERLEAVED</span>
-            <small class="mono">стандартный ioctl</small>
+            <span>RW</span>
+            <small class="mono">ioctl</small>
           </button>
           <button class="seg-btn seg-io" type="button" data-io="mmap">
-            <span>MMAP_INTERLEAVED</span>
-            <small class="mono">zero-copy DMA ring</small>
+            <span>MMAP</span>
+            <small class="mono">zero-copy ring</small>
+          </button>
+          <button class="seg-btn seg-io" type="button" data-io="mmap_slice">
+            <span>MICRO-SLICE</span>
+            <small class="mono">1ms Diretta load</small>
           </button>
         </div>
       </div>

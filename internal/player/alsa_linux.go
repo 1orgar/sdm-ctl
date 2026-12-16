@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -45,18 +46,24 @@ type linuxALSASink struct {
 	ioMode       string
 
 	// MMAP_INTERLEAVED fields (nil when ioMode == "rw").
-	mmapBuf []byte
-	applPtr uint64
+	mmapBuf            []byte
+	applPtr            uint64
+	lastBufferedFrames uint64
+
+	// H12: Diretta-style 1 ms Constant-Load Micro-Slice MMAP pacing.
+	microSlice  bool
+	sliceFrames int
+	nextSliceAt time.Time
 
 	mu     sync.Mutex
 	closed bool
 }
 
 // OpenALSASink opens /dev/snd/pcmC<cardIndex>D0p directly via Linux ALSA ioctls (zero CGO, zero libasound).
-// When IOMode=="mmap", attempts zero-copy MMAP_INTERLEAVED and gracefully falls back to RW_INTERLEAVED if unsupported.
+// When IOMode=="mmap" or "mmap_slice", attempts zero-copy MMAP_INTERLEAVED and gracefully falls back to RW_INTERLEAVED if unsupported.
 func OpenALSASink(cfg SinkConfig) (AudioSink, error) {
-	if cfg.IOMode == IOModeMMAP {
-		if sink, err := openALSASinkWithAccess(cfg, sndPCMAccessMMAPInterleaved, IOModeMMAP); err == nil {
+	if cfg.IOMode == IOModeMMAP || cfg.IOMode == IOModeMMAPSlice {
+		if sink, err := openALSASinkWithAccess(cfg, sndPCMAccessMMAPInterleaved, cfg.IOMode); err == nil {
 			return sink, nil
 		}
 		// Fallback to RW_INTERLEAVED if the USB driver rejects mmap.
@@ -171,6 +178,8 @@ func openALSASinkWithAccess(cfg SinkConfig, accessMode uint32, modeLabel string)
 		boundary:     boundary,
 		ioMode:       modeLabel,
 		mmapBuf:      mmapBuf,
+		microSlice:   modeLabel == IOModeMMAPSlice,
+		sliceFrames:  ComputeMicroSliceFrames(cfg.Rate, int(actualPeriod)),
 	}, nil
 }
 
@@ -185,9 +194,50 @@ func (s *linuxALSASink) WriteFrames(buf []byte, frames int) error {
 		return nil
 	}
 	if s.mmapBuf != nil {
+		if s.microSlice {
+			return s.writeFramesMMAPSlice(buf, frames)
+		}
 		return s.writeFramesMMAP(buf, frames)
 	}
 	return s.writeFramesRW(buf, frames)
+}
+
+// writeFramesMMAPSlice feeds the MMAP DMA ring in uniform ~1.0 ms micro-slices (H12: Diretta-style constant load),
+// preventing large 20-100 Hz burst copies on the SBC DRAM bus once the hardware start cushion is established.
+func (s *linuxALSASink) writeFramesMMAPSlice(buf []byte, frames int) error {
+	step := s.sliceFrames
+	if step <= 0 || step >= frames {
+		return s.writeFramesMMAP(buf, frames)
+	}
+	off := 0
+	rem := frames
+	for rem > 0 {
+		chunk := step
+		if chunk > rem {
+			chunk = rem
+		}
+		nBytes := chunk * s.frameBytes
+		if err := s.writeFramesMMAP(buf[off:off+nBytes], chunk); err != nil {
+			return err
+		}
+		off += nBytes
+		rem -= chunk
+
+		// Pace only when ring buffer has >= 2 periods of safety cushion; never delay pre-fill or recovery!
+		if rem > 0 && s.rate > 0 && s.lastBufferedFrames >= uint64(s.periodFrames*2) {
+			chunkDur := time.Duration(int64(chunk) * int64(time.Second) / int64(s.rate))
+			now := time.Now()
+			if s.nextSliceAt.IsZero() || now.Sub(s.nextSliceAt) > 10*time.Millisecond {
+				s.nextSliceAt = now.Add(chunkDur)
+			} else {
+				s.nextSliceAt = s.nextSliceAt.Add(chunkDur)
+			}
+			if wait := time.Until(s.nextSliceAt); wait > 150*time.Microsecond {
+				time.Sleep(wait)
+			}
+		}
+	}
+	return nil
 }
 
 func (s *linuxALSASink) writeFramesRW(buf []byte, frames int) error {
@@ -310,6 +360,9 @@ func (s *linuxALSASink) writeFramesMMAP(buf []byte, frames int) error {
 		}
 
 		s.applPtr += toCopy
+		if avail >= toCopy {
+			s.lastBufferedFrames = bufSize - (avail - toCopy)
+		}
 		if s.boundary > 0 && s.applPtr >= s.boundary {
 			s.applPtr %= s.boundary
 		}

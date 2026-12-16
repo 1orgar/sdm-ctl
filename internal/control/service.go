@@ -66,12 +66,14 @@ type SystemStatus struct {
 	Appliance       ApplianceStatus         `json:"appliance"`
 }
 
-// ApplianceStatus groups Purist Zero-Bloat Hardware & Determinism Appliance states (H2, H3, H4, H6).
+// ApplianceStatus groups Purist Zero-Bloat Hardware & Determinism Appliance states (H2, H3, H4, H6, H11, H15).
 type ApplianceStatus struct {
 	DarkGate     rt.DarkGateStatus    `json:"dark_gate"`
 	GCFreeze     rt.GCFreezeStatus    `json:"gc_freeze"`
+	QuietPHY     rt.QuietPHYStatus    `json:"quiet_phy"`
 	Storage      config.StorageStatus `json:"storage"`
 	ClockHoldSec int                  `json:"clock_hold_sec"`
+	AltsetGuard  bool                 `json:"altset_guard"`
 }
 
 // ApplianceConfigPatch describes optional live updates to Purist Appliance controls.
@@ -79,6 +81,8 @@ type ApplianceConfigPatch struct {
 	DarkGate      *bool `json:"dark_gate,omitempty"`
 	ZeroDiskWrite *bool `json:"zero_disk_write,omitempty"`
 	GCFreeze      *bool `json:"gc_freeze,omitempty"`
+	QuietPHY      *bool `json:"quiet_phy,omitempty"`
+	AltsetGuard   *bool `json:"altset_guard,omitempty"`
 	ClockHoldSec  *int  `json:"clock_hold_sec,omitempty"`
 }
 
@@ -95,6 +99,7 @@ type Service struct {
 	scope      *rt.DeterminismScope
 	darkGate   *rt.DarkGate
 	gcFreeze   *rt.GCFreezeController
+	quietPHY   *rt.QuietPHYController
 	usbHealth  *rt.USBHealthMonitor
 
 	hwStreaming atomic.Bool
@@ -124,10 +129,12 @@ type Service struct {
 	bitPerfectLock bool
 	friendlyName    string
 	lmsServer       string
-	darkGateEnabled bool
-	gcFreezeEnabled bool
-	clockHoldSec    int
-	lastSeenXRuns   uint64
+	darkGateEnabled    bool
+	gcFreezeEnabled    bool
+	quietPHYEnabled    bool
+	altsetGuardEnabled bool
+	clockHoldSec       int
+	lastSeenXRuns      uint64
 
 	subMu       sync.Mutex
 	subscribers map[chan SystemStatus]struct{}
@@ -152,6 +159,8 @@ func NewService(
 	lmsServer := cfg.LMSServer
 	darkGateEnabled := !cfg.DisableDarkGate
 	gcFreezeEnabled := !cfg.DisableGCFreeze
+	quietPHYEnabled := !cfg.DisableQuietPHY
+	altsetGuardEnabled := !cfg.DisableAltsetGuard
 	zeroDiskWrite := cfg.ZeroDiskWrite
 	clockHoldSec := cfg.DefaultClockHold
 	if clockHoldSec < 0 {
@@ -193,6 +202,12 @@ func NewService(
 			if saved.GCFreeze != nil && !cfg.DisableGCFreeze {
 				gcFreezeEnabled = *saved.GCFreeze
 			}
+			if saved.QuietPHY != nil && !cfg.DisableQuietPHY {
+				quietPHYEnabled = *saved.QuietPHY
+			}
+			if saved.AltsetGuard != nil && !cfg.DisableAltsetGuard {
+				altsetGuardEnabled = *saved.AltsetGuard
+			}
 			if saved.ZeroDiskWrite != nil && !cfg.ZeroDiskWrite {
 				zeroDiskWrite = *saved.ZeroDiskWrite
 			}
@@ -210,36 +225,41 @@ func NewService(
 	scope := rt.NewDeterminismScope()
 	darkGate := rt.NewDarkGate(darkGateEnabled, cfg.DryRun, logger)
 	gcFreeze := rt.NewGCFreezeController(gcFreezeEnabled, logger)
+	quietPHY := rt.NewQuietPHYController(quietPHYEnabled, cfg.DryRun, logger)
 	usbHealth := rt.NewUSBHealthMonitor(cfg.ProcAsoundPath, cfg.DryRun)
 
 	svc := &Service{
-		cfg:             cfg,
-		logger:          logger,
-		detector:        detector,
-		alsaRead:        alsaRead,
-		stateStore:      stateStore,
-		player:          pl,
-		scope:           scope,
-		darkGate:        darkGate,
-		gcFreeze:        gcFreeze,
-		usbHealth:       usbHealth,
-		inputMode:       inputMode,
-		dsdMode:         initialMode,
-		bufferPreset:    bufferPreset,
-		ioMode:          ioMode,
-		bitPerfectLock:  bitPerfectLock,
-		preferredDACID:  preferredDAC,
-		friendlyName:    friendlyName,
-		lmsServer:       lmsServer,
-		darkGateEnabled: darkGateEnabled,
-		gcFreezeEnabled: gcFreezeEnabled,
-		clockHoldSec:    clockHoldSec,
-		subscribers:     make(map[chan SystemStatus]struct{}),
+		cfg:                cfg,
+		logger:             logger,
+		detector:           detector,
+		alsaRead:           alsaRead,
+		stateStore:         stateStore,
+		player:             pl,
+		scope:              scope,
+		darkGate:           darkGate,
+		gcFreeze:           gcFreeze,
+		quietPHY:           quietPHY,
+		usbHealth:          usbHealth,
+		inputMode:          inputMode,
+		dsdMode:            initialMode,
+		bufferPreset:       bufferPreset,
+		ioMode:             ioMode,
+		bitPerfectLock:     bitPerfectLock,
+		preferredDACID:     preferredDAC,
+		friendlyName:       friendlyName,
+		lmsServer:          lmsServer,
+		darkGateEnabled:    darkGateEnabled,
+		gcFreezeEnabled:    gcFreezeEnabled,
+		quietPHYEnabled:    quietPHYEnabled,
+		altsetGuardEnabled: altsetGuardEnabled,
+		clockHoldSec:       clockHoldSec,
+		subscribers:        make(map[chan SystemStatus]struct{}),
 	}
 
 	if pl != nil {
 		pl.SetScope(scope)
 		pl.SetClockHold(time.Duration(clockHoldSec) * time.Second)
+		pl.SetAltsetGuard(altsetGuardEnabled)
 		pl.SetPlaybackStateHook(func(active bool, cardIdx int) {
 			svc.hwStreaming.Store(active)
 			svc.darkGate.SetStreaming(active, cardIdx)
@@ -785,6 +805,15 @@ func (s *Service) SDMLinkBufferFillPermille() (uint16, bool) {
 	return fill, tel.State == "XRUN"
 }
 
+// VerifySDMLinkStreamCRC implements sdmlink.StreamCRCVerifier, comparing the remote sender's
+// pre-network StreamCRC32 directly against the local ALSA DMA write slice (H16).
+func (s *Service) VerifySDMLinkStreamCRC(expectedCRC uint32, expectedBytes, substituted uint64) (uint32, bool) {
+	if s.player == nil {
+		return 0, false
+	}
+	return s.player.VerifySDMLinkCRC32(expectedCRC, expectedBytes, substituted)
+}
+
 // --- Built-in DAC Testbench & Automated Rate Sweep ---
 
 // StartTestbench launches the built-in 64-bit signal generator directly on the selected USB DAC.
@@ -836,11 +865,19 @@ func (s *Service) SetApplianceConfig(patch ApplianceConfigPatch) error {
 	if patch.GCFreeze != nil {
 		s.gcFreezeEnabled = *patch.GCFreeze
 	}
+	if patch.QuietPHY != nil {
+		s.quietPHYEnabled = *patch.QuietPHY
+	}
+	if patch.AltsetGuard != nil {
+		s.altsetGuardEnabled = *patch.AltsetGuard
+	}
 	if patch.ClockHoldSec != nil {
 		s.clockHoldSec = *patch.ClockHoldSec
 	}
 	dg := s.darkGateEnabled
 	gcf := s.gcFreezeEnabled
+	qphy := s.quietPHYEnabled
+	ag := s.altsetGuardEnabled
 	holdSec := s.clockHoldSec
 	s.mu.Unlock()
 
@@ -849,6 +886,12 @@ func (s *Service) SetApplianceConfig(patch ApplianceConfigPatch) error {
 	}
 	if patch.GCFreeze != nil && s.gcFreeze != nil {
 		s.gcFreeze.SetEnabled(gcf)
+	}
+	if patch.QuietPHY != nil && s.quietPHY != nil {
+		s.quietPHY.SetEnabled(qphy)
+	}
+	if patch.AltsetGuard != nil && s.player != nil {
+		s.player.SetAltsetGuard(ag)
 	}
 	if patch.ClockHoldSec != nil && s.player != nil {
 		s.player.SetClockHold(time.Duration(holdSec) * time.Second)
@@ -960,6 +1003,8 @@ func (s *Service) snapshotPersistedState() config.PersistedState {
 	bp := s.bitPerfectLock
 	dg := s.darkGateEnabled
 	gcf := s.gcFreezeEnabled
+	qphy := s.quietPHYEnabled
+	ag := s.altsetGuardEnabled
 	hold := s.clockHoldSec
 	st := config.PersistedState{
 		DACID:          s.preferredDACID,
@@ -973,6 +1018,8 @@ func (s *Service) snapshotPersistedState() config.PersistedState {
 		DarkGate:       &dg,
 		ZeroDiskWrite:  &zeroWrite,
 		GCFreeze:       &gcf,
+		QuietPHY:       &qphy,
+		AltsetGuard:    &ag,
 		ClockHoldSec:   &hold,
 	}
 	s.mu.RUnlock()
@@ -1100,10 +1147,12 @@ func (s *Service) Status(_ context.Context) SystemStatus {
 	bitPerfectLock := s.bitPerfectLock
 	lmsServer := s.lmsServer
 	clockHoldSec := s.clockHoldSec
+	altsetGuard := s.altsetGuardEnabled
 	prevXRuns := s.lastSeenXRuns
 	s.mu.RUnlock()
 
 	plStatus := s.player.Status()
+	dmaHz := s.player.MeasuredDMARateHz()
 
 	var (
 		alsaTelemetry alsa.Telemetry
@@ -1122,7 +1171,7 @@ func (s *Service) Status(_ context.Context) SystemStatus {
 	alsaRunning := alsaTelemetry.State == "RUNNING"
 	var usbSnap rt.USBHealthSnapshot
 	if s.usbHealth != nil {
-		usbSnap = s.usbHealth.Sample(cardIdx, alsaRunning)
+		usbSnap = s.usbHealth.SampleWithClock(cardIdx, alsaRunning, alsaTelemetry.Rate, dmaHz)
 	}
 
 	if alsaTelemetry.XRunCount > prevXRuns {
@@ -1163,6 +1212,7 @@ func (s *Service) Status(_ context.Context) SystemStatus {
 	var (
 		dgStatus      rt.DarkGateStatus
 		gcfStatus     rt.GCFreezeStatus
+		qphyStatus    rt.QuietPHYStatus
 		storageStatus config.StorageStatus
 	)
 	if s.darkGate != nil {
@@ -1170,6 +1220,9 @@ func (s *Service) Status(_ context.Context) SystemStatus {
 	}
 	if s.gcFreeze != nil {
 		gcfStatus = s.gcFreeze.Status()
+	}
+	if s.quietPHY != nil {
+		qphyStatus = s.quietPHY.Status()
 	}
 	if s.stateStore != nil {
 		storageStatus = s.stateStore.Status()
@@ -1205,8 +1258,10 @@ func (s *Service) Status(_ context.Context) SystemStatus {
 		Appliance: ApplianceStatus{
 			DarkGate:     dgStatus,
 			GCFreeze:     gcfStatus,
+			QuietPHY:     qphyStatus,
 			Storage:      storageStatus,
 			ClockHoldSec: clockHoldSec,
+			AltsetGuard:  altsetGuard,
 		},
 	}
 }
@@ -1276,6 +1331,9 @@ func (s *Service) Shutdown() {
 	if s.gcFreeze != nil {
 		s.gcFreeze.Shutdown()
 	}
+	if s.quietPHY != nil {
+		s.quietPHY.Shutdown()
+	}
 	if s.usbHealth != nil {
 		s.usbHealth.Close()
 	}
@@ -1333,7 +1391,7 @@ func isValidBufferPreset(v string) bool {
 }
 
 func isValidIOMode(v string) bool {
-	return v == player.IOModeRW || v == player.IOModeMMAP
+	return v == player.IOModeRW || v == player.IOModeMMAP || v == player.IOModeMMAPSlice
 }
 
 func isValidInputMode(v string) bool {

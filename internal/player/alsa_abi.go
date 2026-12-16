@@ -28,9 +28,31 @@ const (
 
 // IOMode selects ALSA frame transfer mode.
 const (
-	IOModeRW   = "rw"   // SNDRV_PCM_ACCESS_RW_INTERLEAVED
-	IOModeMMAP = "mmap" // SNDRV_PCM_ACCESS_MMAP_INTERLEAVED (zero-copy DMA ring buffer)
+	IOModeRW        = "rw"         // SNDRV_PCM_ACCESS_RW_INTERLEAVED
+	IOModeMMAP      = "mmap"       // SNDRV_PCM_ACCESS_MMAP_INTERLEAVED (zero-copy DMA ring buffer)
+	IOModeMMAPSlice = "mmap_slice" // Diretta-style 1 ms Constant-Load Micro-Slice MMAP pacing (H12)
 )
+
+// ComputeMicroSliceFrames computes an even ~1.0 ms frame quantum (aligned to 8 x 125 us USB 2.0 microframes)
+// for Diretta-style Constant-Load MMAP pacing (H12), keeping CPU/DRAM current ripple >= 1 kHz above audible bass.
+func ComputeMicroSliceFrames(rate, periodFrames int) int {
+	if rate <= 0 {
+		return 64
+	}
+	// 1.0 ms quantum = rate / 1000 frames.
+	q := (rate + 500) / 1000
+	if q < 32 {
+		q = 32
+	}
+	if periodFrames >= 64 && q > periodFrames/2 {
+		q = periodFrames / 2
+	}
+	// Always even so DoP 0x05/0xFA alternating frame parity is preserved across slices.
+	if q%2 != 0 {
+		q++
+	}
+	return q
+}
 
 // BufferTargets returns (periodMs, periods) for a named buffer preset.
 func BufferTargets(preset string) (periodMs int, periods int) {

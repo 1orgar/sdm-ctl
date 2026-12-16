@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"net"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/sdm-ctl/sdm-ctl/internal/player"
+	"github.com/sdm-ctl/sdm-ctl/internal/rt"
 )
 
 const (
@@ -219,6 +221,7 @@ func SendFileOrStdin(ctx context.Context, opts SendOptions) error {
 	if tc, ok := ctrlConn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
+	rt.ApplyAudioSocketQoS(ctrlConn)
 
 	var lastSeq uint32
 	for idx, path := range paths {
@@ -267,6 +270,7 @@ func SendFrames(
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
+	rt.ApplyAudioSocketQoS(conn)
 	_, err = sendSegmentOnConn(ctx, conn, opts, hdr, alsaFmt, frameSrc, rawReader, true)
 	return err
 }
@@ -292,15 +296,16 @@ func sendSegmentOnConn(
 	if ack.StatusFlags&AckRejected != 0 {
 		return 0, errors.New("SDM-Link session rejected by endpoint (check Input Mode or DAC)")
 	}
+	verifyE2E := (hdr.Flags&FlagStreamCRC) != 0 && (ack.StatusFlags&AckStreamCRC) != 0
 
 	if (hdr.Flags&FlagUDPIso) != 0 && (ack.StatusFlags&AckUDPIso) != 0 {
 		sessID, udpPort := DecodeHandshakeUDP(ack.AckSeq)
 		if sessID != 0 && udpPort != 0 {
-			return sendSegmentUDPIso(ctx, ctrlConn, opts, hdr, alsaFmt, sessID, udpPort, frameSrc, rawReader, sendFinalEOS)
+			return sendSegmentUDPIso(ctx, ctrlConn, opts, hdr, alsaFmt, sessID, udpPort, verifyE2E, frameSrc, rawReader, sendFinalEOS)
 		}
 	}
 
-	return sendSegmentTCP(ctx, ctrlConn, opts, hdr, alsaFmt, frameSrc, rawReader, sendFinalEOS)
+	return sendSegmentTCP(ctx, ctrlConn, opts, hdr, alsaFmt, verifyE2E, frameSrc, rawReader, sendFinalEOS)
 }
 
 func sendSegmentUDPIso(
@@ -310,6 +315,7 @@ func sendSegmentUDPIso(
 	hdr SessionHeader,
 	alsaFmt uint32,
 	sessID, udpPort uint16,
+	verifyE2E bool,
 	frameSrc player.FrameSource,
 	rawReader io.Reader,
 	sendFinalEOS bool,
@@ -328,6 +334,7 @@ func sendSegmentUDPIso(
 	}
 	defer udpConn.Close()
 	_ = udpConn.SetWriteBuffer(1024 * 1024)
+	rt.ApplyAudioSocketQoS(udpConn)
 
 	txSock := newTxTimeSocket(udpConn, opts.EnableTxTime && !opts.DisablePace)
 
@@ -343,13 +350,12 @@ func sendSegmentUDPIso(
 	var (
 		histMu           sync.Mutex
 		history          [senderHistorySlots]sentUDPSlot
-		fillAtomic       atomic.Uint32
-		xrunAtomic       atomic.Bool
+		pacerMu          sync.Mutex
+		pacer            = newPIPacer()
 		lastCtrlBeaconNs atomic.Int64
 		ctrlBroken       atomic.Bool
 		stopCtrl         atomic.Bool
 	)
-	fillAtomic.Store(650)
 	lastCtrlBeaconNs.Store(time.Now().UnixNano())
 
 	ctrlDone := make(chan struct{})
@@ -398,8 +404,10 @@ func sendSegmentUDPIso(
 				}
 				continue
 			}
-			fillAtomic.Store(uint32(ack.BufferFillPermille))
-			xrunAtomic.Store((ack.StatusFlags & AckXRUN) != 0)
+			nowBeacon := time.Now()
+			pacerMu.Lock()
+			pacer.ObserveBeacon(ack.BufferFillPermille, (ack.StatusFlags&AckXRUN) != 0, nowBeacon)
+			pacerMu.Unlock()
 		}
 	}()
 
@@ -415,7 +423,10 @@ func sendSegmentUDPIso(
 	nsPerPacket := float64(pktFrames) * 1e9 / float64(hdr.SampleRate)
 	nextSend := time.Now()
 	nextTxClockNs := txSock.NowNs() + txTimeLeadNs
-	var seq uint32
+	var (
+		seq       uint32
+		streamCRC uint32
+	)
 
 	for {
 		if ctx.Err() != nil {
@@ -452,6 +463,9 @@ func sendSegmentUDPIso(
 			}
 
 			seq++
+			if verifyE2E {
+				streamCRC = crc32.Update(streamCRC, crc32.IEEETable, buf[:nBytes])
+			}
 			histMu.Lock()
 			slot := &history[seq%senderHistorySlots]
 			slot.seq = seq
@@ -474,16 +488,12 @@ func sendSegmentUDPIso(
 			}
 
 			if !opts.DisablePace && seq > 10 {
-				stepNs := nsPerPacket
-				fill := fillAtomic.Load()
-				if xrunAtomic.Swap(false) || (fill > 0 && fill < 450) {
-					stepNs *= 0.90
-				} else if fill > 780 {
-					stepNs *= 1.04
-				}
+				pacerMu.Lock()
+				stepNs := pacer.NextStepNs(nsPerPacket)
+				pacerMu.Unlock()
 
 				nextSend = nextSend.Add(time.Duration(stepNs))
-				nextTxClockNs += int64(stepNs)
+				nextTxClockNs += stepNs
 				if nowClk := txSock.NowNs(); nextTxClockNs < nowClk {
 					nextTxClockNs = nowClk + txTimeLeadNs
 				}
@@ -498,6 +508,11 @@ func sendSegmentUDPIso(
 		if readErr != nil {
 			stopCtrlReader()
 			if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
+				if verifyE2E && seq > 0 {
+					if err := verifyStreamOnCtrl(ctrlConn, seq+1, streamCRC); err != nil {
+						return seq, err
+					}
+				}
 				if sendFinalEOS {
 					eosSeq := seq + 1
 					_, _ = udpConn.Write(EncodeUDPPacket(wirePkt[:], UDPPacketHeader{
@@ -560,6 +575,7 @@ func sendSegmentTCP(
 	opts SendOptions,
 	hdr SessionHeader,
 	alsaFmt uint32,
+	verifyE2E bool,
 	frameSrc player.FrameSource,
 	rawReader io.Reader,
 	sendFinalEOS bool,
@@ -572,12 +588,17 @@ func sendSegmentTCP(
 	buf := make([]byte, periodFrames*frameBytes)
 	withCRC := (hdr.Flags & FlagCRC32) != 0
 
-	nominalInterval := time.Duration(int64(periodFrames)*int64(time.Second)/int64(hdr.SampleRate))
-	if nominalInterval < time.Millisecond {
-		nominalInterval = time.Millisecond
+	nominalNs := float64(periodFrames) * 1e9 / float64(hdr.SampleRate)
+	if nominalNs < 1e6 {
+		nominalNs = 1e6
 	}
+	nominalInterval := time.Duration(nominalNs)
+	pacer := newPIPacer()
 
-	var seq uint32
+	var (
+		seq       uint32
+		streamCRC uint32
+	)
 	nextTick := time.Now()
 
 	for {
@@ -601,6 +622,9 @@ func sendSegmentTCP(
 
 		if nBytes > 0 {
 			seq++
+			if verifyE2E {
+				streamCRC = crc32.Update(streamCRC, crc32.IEEETable, buf[:nBytes])
+			}
 			if err := WritePacket(conn, seq, buf[:nBytes], withCRC); err != nil {
 				return seq, fmt.Errorf("write packet %d: %w", seq, err)
 			}
@@ -611,13 +635,8 @@ func sendSegmentTCP(
 			}
 
 			if !opts.DisablePace && seq > 4 {
-				pace := nominalInterval
-				switch {
-				case ack.BufferFillPermille > 780:
-					pace = time.Duration(float64(nominalInterval) * 1.04)
-				case ack.BufferFillPermille > 0 && ack.BufferFillPermille < 450:
-					pace = time.Duration(float64(nominalInterval) * 0.90)
-				}
+				pacer.ObserveBeacon(ack.BufferFillPermille, (ack.StatusFlags&AckXRUN) != 0, time.Now())
+				pace := time.Duration(pacer.NextStepNs(nominalNs))
 				nextTick = nextTick.Add(pace)
 				if wait := time.Until(nextTick); wait > 0 {
 					select {
@@ -633,6 +652,11 @@ func sendSegmentTCP(
 
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
+				if verifyE2E && seq > 0 {
+					if err := verifyStreamOnCtrl(conn, seq+1, streamCRC); err != nil {
+						return seq, err
+					}
+				}
 				if sendFinalEOS {
 					_ = WriteControlPacket(conn, seq+1, CtrlMagicEOS)
 				}
@@ -643,13 +667,35 @@ func sendSegmentTCP(
 	}
 }
 
+func verifyStreamOnCtrl(ctrlConn net.Conn, nextSeq uint32, streamCRC uint32) error {
+	if err := WriteVerifyPacket(ctrlConn, nextSeq, streamCRC); err != nil {
+		return fmt.Errorf("write SDMV verify: %w", err)
+	}
+	_ = ctrlConn.SetReadDeadline(time.Now().Add(350 * time.Millisecond))
+	defer func() { _ = ctrlConn.SetReadDeadline(time.Time{}) }()
+
+	for i := 0; i < 12; i++ {
+		ack, err := ReadAck(ctrlConn)
+		if err != nil {
+			return fmt.Errorf("read SDMV verify ACK: %w", err)
+		}
+		if (ack.StatusFlags & AckVerified) != 0 {
+			if ack.BufferFillPermille != 1 {
+				return fmt.Errorf("end-to-end Bit-Perfect CRC32 mismatch: sender=0x%08X endpoint=0x%08X", streamCRC, ack.AckSeq)
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
 func buildFlags(isDSD, crc, udpIso, clockHold bool) uint8 {
 	var f uint8
 	if isDSD {
 		f |= FlagDSD
 	}
 	if crc {
-		f |= FlagCRC32
+		f |= FlagCRC32 | FlagStreamCRC
 	}
 	if udpIso {
 		f |= FlagUDPIso

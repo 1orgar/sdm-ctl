@@ -39,6 +39,48 @@ func (p *Player) ClockHoldDuration() time.Duration {
 	return p.clockHoldDur
 }
 
+// SetAltsetGuard enables or disables clickless DSD/PCM UAC2 Altset transition protection (H15).
+// When enabled, switching between PCM and Native DSD/DoP (or changing DSD rates) injects 15ms of
+// out-of-band zero-DC silence (0x69 / 0x05·FA / 0x00) and enforces a 25ms XMOS multiplexer settle window.
+func (p *Player) SetAltsetGuard(enabled bool) {
+	p.mu.Lock()
+	p.altsetGuard = enabled
+	p.mu.Unlock()
+}
+
+// AltsetGuard reports whether clickless DSD/PCM Altset protection is enabled.
+func (p *Player) AltsetGuard() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.altsetGuard
+}
+
+func (p *Player) writeAltsetGuardSilence(sink AudioSink, outMode string, channels, alsaRate, durMs int) {
+	if sink == nil || alsaRate <= 0 || durMs <= 0 {
+		return
+	}
+	frameBytes := sink.FrameBytes()
+	if frameBytes <= 0 {
+		return
+	}
+	frames := (alsaRate * durMs) / 1000
+	if frames < 64 {
+		frames = 64
+	}
+	if maxF := len(p.holdArena) / frameBytes; frames > maxF {
+		frames = maxF
+	}
+	if frames%2 != 0 {
+		frames--
+	}
+	if frames < 2 {
+		return
+	}
+	buf := p.holdArena[:frames*frameBytes]
+	fillClicklessSilence(buf, outMode, channels, frames, frameBytes)
+	_ = sink.WriteFrames(buf, frames)
+}
+
 // SetPlaybackStateHook registers an instant serialized callback invoked whenever ALSA hardware
 // transitions between IDLE and ACTIVE (covering both real streaming and Clock-Hold).
 func (p *Player) SetPlaybackStateHook(fn func(active bool, cardIndex int)) {
@@ -183,9 +225,29 @@ func (p *Player) acquireOrOpenSink(
 			return w.sink, true, nil
 		}
 
+		if p.AltsetGuard() && (w.outMode == "native" || w.outMode == "dop") {
+			p.writeAltsetGuardSilence(w.sink, w.outMode, w.channels, w.rate, 15)
+		}
 		_ = w.sink.Drain()
 		_ = w.sink.Close()
+		p.warmMu.Lock()
+		p.lastHWCloseAt = time.Now()
+		p.warmMu.Unlock()
 		p.setWarmHardwareActive(false, w.cardIndex)
+	}
+
+	guardOn := p.AltsetGuard()
+	p.warmMu.Lock()
+	prevMode := p.lastHWOutMode
+	prevRate := p.lastHWRate
+	prevClose := p.lastHWCloseAt
+	p.warmMu.Unlock()
+
+	isAltsetSwitch := (prevMode != "" && prevMode != outMode) || (outMode != "pcm" && prevRate != alsaRate)
+	if guardOn && isAltsetSwitch && !prevClose.IsZero() {
+		if wait := 25*time.Millisecond - time.Since(prevClose); wait > 0 {
+			time.Sleep(wait)
+		}
 	}
 
 	var (
@@ -202,7 +264,18 @@ func (p *Player) acquireOrOpenSink(
 			IOMode:       opts.IOMode,
 		})
 		if openErr == nil {
+			p.warmMu.Lock()
+			p.lastHWOutMode = outMode
+			p.lastHWRate = alsaRate
+			if guardOn && isAltsetSwitch {
+				p.altsetGuardCount++
+			}
+			p.warmMu.Unlock()
+
 			p.setStreamHardwareActive(true, opts.CardIndex)
+			if guardOn && isAltsetSwitch {
+				p.writeAltsetGuardSilence(newSink, outMode, channels, alsaRate, 15)
+			}
 			return newSink, false, nil
 		}
 	}
@@ -229,9 +302,15 @@ func (p *Player) releaseOrParkSink(
 		if dropOnClose {
 			_ = sink.Drop()
 		} else {
+			if p.AltsetGuard() && (outMode == "native" || outMode == "dop") {
+				p.writeAltsetGuardSilence(sink, outMode, channels, alsaRate, 15)
+			}
 			_ = sink.Drain()
 		}
 		_ = sink.Close()
+		p.warmMu.Lock()
+		p.lastHWCloseAt = time.Now()
+		p.warmMu.Unlock()
 		p.setStreamHardwareActive(false, opts.CardIndex)
 		return
 	}

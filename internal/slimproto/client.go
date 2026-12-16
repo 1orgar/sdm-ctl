@@ -16,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/sdm-ctl/sdm-ctl/internal/rt"
 )
 
 // Backend bridges the built-in SlimProto (Music Assistant / Lyrion LMS) client to the control plane & ALSA engine.
@@ -203,6 +205,7 @@ func (c *Client) runSession(ctx context.Context, target, srvName string) error {
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
+	rt.ApplyAudioSocketQoS(conn)
 
 	c.mu.Lock()
 	c.conn = conn
@@ -347,6 +350,7 @@ func (c *Client) handleStartStream(ctx context.Context, ctrlConn net.Conn, peerI
 		c.sendSTAT(ctrlConn, [4]byte{'S', 'T', 'M', 'n'}, 0)
 		return
 	}
+	rt.ApplyAudioSocketQoS(sc)
 
 	c.mu.Lock()
 	c.streamConn = sc

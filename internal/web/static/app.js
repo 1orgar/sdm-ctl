@@ -13,6 +13,7 @@
     modePill: $("mode-pill"),
     profileTag: $("profile-tag"),
     rtHeroTag: $("rt-hero-tag"),
+    bitproofHeroTag: $("bitproof-hero-tag"),
     heroRateMain: $("hero-rate-main"),
     heroRateSub: $("hero-rate-sub"),
     heroFormat: $("hero-format"),
@@ -89,6 +90,12 @@
     btnDarkGate: $("btn-dark-gate"),
     darkGateVal: $("dark-gate-val"),
     darkGateSub: $("dark-gate-sub"),
+    btnQuietPhy: $("btn-quiet-phy"),
+    quietPhyVal: $("quiet-phy-val"),
+    quietPhySub: $("quiet-phy-sub"),
+    btnAltsetGuard: $("btn-altset-guard"),
+    bitproofVal: $("bitproof-val"),
+    bitproofSub: $("bitproof-sub"),
     btnGcFreeze: $("btn-gc-freeze"),
     gcFreezeVal: $("gc-freeze-val"),
     gcFreezeSub: $("gc-freeze-sub"),
@@ -149,6 +156,8 @@
   let slimInputInitialized = false;
   let currentDarkGate = true;
   let currentGcFreeze = true;
+  let currentQuietPhy = true;
+  let currentAltsetGuard = true;
   let currentZeroWrite = false;
   let currentRootRO = false;
 
@@ -522,9 +531,10 @@
     const d = det || {};
     const rt = d.rt || {};
 
+    const mlock = rt.mem_locked ? " · MLOCK" : "";
     const rtLabel = rt.enabled
-      ? `${rt.policy} P${rt.priority} · CPU #${rt.audio_core}/${rt.num_cpus}`
-      : `${rt.policy || "SCHED_OTHER"} · CPU #${rt.audio_core ?? 0}/${rt.num_cpus || 1}`;
+      ? `${rt.policy} P${rt.priority} · CPU #${rt.audio_core}/${rt.num_cpus}${mlock}`
+      : `${rt.policy || "SCHED_OTHER"} · CPU #${rt.audio_core ?? 0}/${rt.num_cpus || 1}${mlock}`;
     els.scopeRtSched.textContent = rtLabel;
     els.scopeRtSched.className = rt.policy === "SCHED_FIFO" ? "accent-green" : "accent-cyan";
     els.dacRtBadge.textContent = rtLabel;
@@ -539,7 +549,7 @@
     els.scopeP99.textContent = `${d.p99_us || 0} µs`;
     els.scopeMax.textContent = `${d.max_us || 0} µs`;
 
-    els.scopeCtx.textContent = `${d.vol_ctx_per_sec || 0} vol · ${d.invol_ctx_per_sec || 0} invol`;
+    els.scopeCtx.textContent = `${d.vol_ctx_per_sec || 0} vol · ${d.invol_ctx_per_sec || 0} invol · ${d.min_flt_per_sec || 0} flt`;
 
     const tempStr = d.cpu_temp_c > 0 ? `${d.cpu_temp_c.toFixed(1)} °C` : "— °C";
     const freqStr = d.cpu_freq_mhz > 0 ? `${d.cpu_freq_mhz} MHz` : "— MHz";
@@ -566,11 +576,13 @@
     const app = s.appliance || {};
     const dg = app.dark_gate || {};
     const gcf = app.gc_freeze || {};
+    const qphy = app.quiet_phy || {};
     const stg = app.storage || {};
     const pl = s.player || {};
+    const bp = pl.bit_proof || {};
     const holdSec = Number(app.clock_hold_sec ?? 5);
 
-    // H8: USB URB & Isochronous Health
+    // H8 + H13: USB URB & UAC2 Async Crystal Clock Drift (ppm)
     const uStatus = usb.status || "no_dac";
     const pillMap = {
       healthy: { txt: `USB: HEALTHY (${usb.usb_path || "UAC2"})`, cls: "pipe-state on-upnp" },
@@ -592,24 +604,73 @@
       els.usbErrLine.textContent = `! ${usb.last_error}`;
       els.usbErrLine.className = "appliance-sub accent-red";
     } else {
-      const pmInfo = usb.device_power ? ` · PM:${usb.device_power}/${usb.hub_power || "—"}` : "";
-      els.usbErrLine.textContent = `EMI:${usb.cable_errors || 0} · ISO:${usb.iso_drops || 0} · VBUS:${usb.power_drops || 0}${pmInfo}`;
+      let clkStr = "Clock: —";
+      if (usb.clock_source) {
+        const ppm = Number(usb.clock_drift_ppm || 0);
+        const sign = ppm > 0 ? "+" : "";
+        clkStr = `Clock: ${sign}${ppm.toFixed(1)} ppm (${usb.clock_source})`;
+      }
+      els.usbErrLine.textContent = `${clkStr} · EMI:${usb.cable_errors || 0} ISO:${usb.iso_drops || 0} VBUS:${usb.power_drops || 0}`;
       els.usbErrLine.className = "appliance-sub";
     }
 
-    // H2: Dark-Hardware Gate
+    // H2 + H9 + H10: Dark-Hardware Gate + C-State Lock + Tickless Core Shield
     currentDarkGate = dg.enabled !== false;
     els.btnDarkGate.classList.toggle("active", currentDarkGate);
     if (!currentDarkGate) {
       els.btnDarkGate.textContent = "OFF";
-      els.darkGateVal.textContent = "Периферия в штатном режиме ОС";
+      els.darkGateVal.textContent = "Периферия и C-States в штатном режиме";
+      els.darkGateSub.textContent = "Гашение периферии отключено";
     } else if (dg.active) {
       els.btnDarkGate.textContent = "ENGAGED";
-      els.darkGateVal.textContent = `LED:${dg.leds_blanked || 0} OFF · USB:${dg.usb_ports_locked || 0} ON · WB:${dg.writeback_deferred ? "600s" : "std"}`;
+      const cs = dg.cstate_locked ? "0µs" : "std";
+      const sh = dg.core_shielded ? "SHIELD" : "std";
+      els.darkGateVal.textContent = `LED:${dg.leds_blanked || 0} OFF · USB:${dg.usb_ports_locked || 0} · C-State:${cs} · ${sh}`;
+      els.darkGateSub.textContent = `RPS queues:${dg.shielded_queues || 0} · vmstat:120s · WB:${dg.writeback_deferred ? "600s" : "std"}`;
     } else {
       els.btnDarkGate.textContent = "ARMED";
-      els.darkGateVal.textContent = "Ожидание ALSA RUNNING (LEDs active)";
+      els.darkGateVal.textContent = "LEDs · USB-PM · C-State 0µs · Core Shield";
+      els.darkGateSub.textContent = "Авто-включение при ALSA RUNNING";
     }
+
+    // H11: Quiet-PHY 802.3az EEE + DSCP EF Hardware QoS
+    currentQuietPhy = qphy.enabled !== false;
+    els.btnQuietPhy.classList.toggle("active", currentQuietPhy);
+    els.btnQuietPhy.textContent = currentQuietPhy ? (qphy.active ? "ACTIVE" : "ARMED") : "OFF";
+    const ifList = (qphy.interfaces && qphy.interfaces.length) ? qphy.interfaces.join(",") : "NIC";
+    els.quietPhyVal.textContent = currentQuietPhy
+      ? `802.3az LPI OFF (${ifList})`
+      : "802.3az EEE по умолчанию ОС";
+    els.quietPhySub.textContent = `QoS: ${qphy.dscp || "DSCP EF (0xB8) · SO_PRIORITY 6"}`;
+
+    // H15 + H16: Bit-Perfect CRC32/MD5 Proof & DSD/PCM Altset Guard
+    currentAltsetGuard = app.altset_guard !== false;
+    els.btnAltsetGuard.classList.toggle("active", currentAltsetGuard);
+    els.btnAltsetGuard.textContent = currentAltsetGuard ? "GUARD: ON" : "GUARD: OFF";
+
+    const bpState = bp.state || "idle";
+    if (bpState === "verified") {
+      els.bitproofVal.textContent = `BIT-EXACT VERIFIED (${bp.dma_crc32 || "OK"})`;
+      els.bitproofVal.className = "appliance-val accent-green";
+      els.bitproofHeroTag.textContent = `BIT-EXACT ✓ ${bp.dma_crc32 || ""}`.trim();
+      els.bitproofHeroTag.className = "profile-tag mono accent-green";
+    } else if (bpState === "tracking") {
+      els.bitproofVal.textContent = `TRACKING ${bp.dma_crc32 || "CRC32"}`;
+      els.bitproofVal.className = "appliance-val accent-cyan";
+      els.bitproofHeroTag.textContent = `CRC32 LIVE: ${bp.dma_crc32 || "..."}`;
+      els.bitproofHeroTag.className = "profile-tag mono accent-cyan";
+    } else if (bpState === "mismatch") {
+      els.bitproofVal.textContent = `MISMATCH (${bp.dma_crc32 || "!"} != ${bp.expected_hash || "?"})`;
+      els.bitproofVal.className = "appliance-val accent-red";
+      els.bitproofHeroTag.textContent = "BIT-PROOF: MISMATCH";
+      els.bitproofHeroTag.className = "profile-tag mono accent-red";
+    } else {
+      els.bitproofVal.textContent = "CRC32 / FLAC MD5: STANDBY";
+      els.bitproofVal.className = "appliance-val";
+      els.bitproofHeroTag.textContent = `BIT-EXACT: ${bp.verified_tracks || 0} OK`;
+      els.bitproofHeroTag.className = "profile-tag mono";
+    }
+    els.bitproofSub.textContent = `${bp.method || "E2E CRC32 + FLAC MD5"} · Tracks:${bp.verified_tracks || 0} · Guards:${pl.altset_guards || 0}`;
 
     // H6: GC Freeze & Pre-Pinned Arena
     currentGcFreeze = gcf.enabled !== false;
@@ -670,7 +731,8 @@
     els.heroRawRate.textContent = `ALSA: ${alsa.rate ? `${alsa.rate} Hz` : "—"}`;
     els.heroChannels.textContent = `CH: ${alsa.channels || "—"}`;
     const activeIO = (s.player && s.player.io_mode) || s.io_mode || "rw";
-    els.heroIoMode.textContent = `IO: ${activeIO.toUpperCase()}`;
+    const ioLabel = activeIO === "mmap_slice" ? "MICRO-SLICE 1ms" : activeIO.toUpperCase();
+    els.heroIoMode.textContent = `IO: ${ioLabel}`;
     els.heroDacHw.textContent = s.dac ? `hw:CARD=${s.dac.id},DEV=0` : "hw:CARD=—";
 
     els.pathInput.textContent = s.input_path || "—";
@@ -902,9 +964,29 @@
     const next = !currentDarkGate;
     try {
       await apiPost("/appliance/config", { dark_gate: next });
-      showToast(next ? "Dark-Hardware Gate включён" : "Dark-Hardware Gate отключён");
+      showToast(next ? "Dark Gate + C-State Lock + Core Shield включены" : "Dark-Hardware Gate отключён");
     } catch (err) {
       showToast(`Ошибка Dark-Hardware Gate: ${err.message}`, true);
+    }
+  });
+
+  els.btnQuietPhy.addEventListener("click", async () => {
+    const next = !currentQuietPhy;
+    try {
+      await apiPost("/appliance/config", { quiet_phy: next });
+      showToast(next ? "Quiet-PHY 802.3az EEE отключён (LPI-free Ethernet)" : "Quiet-PHY возвращён к настройкам ОС");
+    } catch (err) {
+      showToast(`Ошибка Quiet-PHY: ${err.message}`, true);
+    }
+  });
+
+  els.btnAltsetGuard.addEventListener("click", async () => {
+    const next = !currentAltsetGuard;
+    try {
+      await apiPost("/appliance/config", { altset_guard: next });
+      showToast(next ? "DSD/PCM Altset Guard включён (15ms 0x69 + 25ms settle)" : "DSD/PCM Altset Guard отключён");
+    } catch (err) {
+      showToast(`Ошибка Altset Guard: ${err.message}`, true);
     }
   });
 

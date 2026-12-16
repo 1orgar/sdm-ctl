@@ -32,11 +32,14 @@
   - Real-time **Latency Scope** measuring period wakeup/write jitter (`p50 / p95 / p99 / max µs`), voluntary/involuntary context switches, SoC temperature & CPU frequency, NIC RX errors, and automatic **XRUN root-cause attribution** (`network_stall` / `cpu_sched_spike` / `usb_cable_emi` / `usb_power_droop` / `xhci_iso_drop` / `usb_alsa_stall`).
 
 - **Purist Zero-Bloat Hardware Guard & Read-Only Appliance Suite**
-  - **Dark-Hardware Gate (`H2`):** On `ALSA RUNNING`, automatically blanks onboard GPIO LEDs and kernel `ledtrig-heartbeat`/`mmc0` softirq timers (`/sys/class/leds/*`), locks USB DAC and parent xHCI root-hub runtime PM (`power/control → on`), and defers VM dirty page writeback (`vm.dirty_writeback_centisecs → 60000`), restoring defaults cleanly on idle or shutdown.
+  - **Dark-Hardware Gate, PM QoS C-State Lock & Tickless Core Shield (`H2 + H9 + H10`):** On `ALSA RUNNING`, automatically blanks onboard GPIO LEDs (`/sys/class/leds/*`), locks USB DAC and root-hub runtime PM (`power/control → on`), opens `/dev/cpu_dma_latency` (`0 µs` C-state lock) + disables deep `cpuidle` states on `AudioCore`, evicts `AudioCore` from network `RPS` softirq queues (`rps_cpus`) and unbound kernel `workqueue/cpumask`, defers 1 Hz `vm.stat_interval` (`1s → 120s`) and `vm.dirty_writeback_centisecs` (`→ 60000`), and locks all process pages in physical DRAM via `mlockall(MCL_CURRENT|MCL_FUTURE)` (`0` page faults).
+  - **Quiet-PHY Ethernet & Hardware DSCP EF QoS (`H11`):** Disables `802.3az` Energy-Efficient Ethernet Low-Power Idle (LPI) micro-bursts on physical Gigabit NICs via raw `SIOCETHTOOL` (`ETHTOOL_SEEE`, zero `ethtool` binary needed) and marks all real-time audio sockets with **DSCP `EF (0xB8)`** + Linux `SO_PRIORITY = 6`.
+  - **Diretta-Style 1 ms Micro-Slice MMAP Pacing (`H12`):** Selectable `MICRO-SLICE` (`mmap_slice`) ALSA I/O mode feeding the mapped DMA ring in uniform `1.0 ms` (`8 × 125 µs` USB High-Speed microframes) slices rather than `20–100 Hz` bursts, pushing SBC DRAM/CPU power ripple above `1 kHz`.
   - **Zero-Disk-Write & Read-Only RootFS Appliance (`H3`):** Byte-deduplicated state store, optional strict `RAM-Only` lock (`0` runtime flash writes), automatic sub-10 ms `MS_REMOUNT rw → fsync → sync → MS_REMOUNT ro` commits on Read-Only RootFS, plus bundled `/usr/local/sbin/sdm-ro-appliance` helper (`status | enable-ro | disable-ro`).
-  - **Universal DAC PLL Clock-Hold (`H4`):** Configurable warm ALSA sink keeper (`Off / 3s / 5s / 10s`, default `5s`) feeding zero-DC digital silence (`0x69` Native DSD, alternating `0x05696900`/`0xFA696900` DoP, `0x00` PCM) across track boundaries and pauses for UPnP, Music Assistant (`SlimProto`), and `SDM-Link` (`0 ms` warm handoff without XMOS relay clicks), paired with In-Band `"SDMR"` / `"SDMH"` multi-rate session switching.
+  - **Universal DAC PLL Clock-Hold & DSD/PCM Altset Guard (`H4 + H15`):** Configurable warm ALSA sink keeper (`Off / 3s / 5s / 10s`, default `5s`) feeding zero-DC digital silence (`0x69` Native DSD, alternating `0x05696900`/`0xFA696900` DoP, `0x00` PCM) across track boundaries and pauses, paired with automatic `15 ms` zero-DC guard + `25 ms` XMOS multiplexer settle window on `PCM ↔ DSD` UAC2 Altset switches.
   - **Headless Go GC Freeze & Pre-Pinned Arenas (`H6`):** Pre-allocated `2 × 256 KB` ALSA DMA transfer buffers and reusable 64-slot UDP reorder ring (`0` hot-path heap allocations), combined with automatic `SetGCPercent(-1)` + `64 MiB` soft memory ceiling during headless playback (`0` Stop-The-World GC pauses, monitored lock-free via `runtime/metrics`).
-  - **Hardware USB URB & Isochronous Health Watchdog (`H8`):** Live sysfs `urbnum` (`URBs/s` & xHCI URB stall detector), link speed guard (`480M High-Speed` vs degraded `12M Full-Speed` cable warning), UAC2 `stream0` async feedback endpoint telemetry (`125 us · ASYNC 0x81`), and non-blocking `/dev/kmsg` fault classifier (`-EPROTO`/`-EILSEQ` cable EMI, xHCI iso drops, 5V VBUS over-current/under-voltage).
+  - **Hardware USB URB Watchdog & UAC2 Async Crystal Drift Meter (`H8 + H13`):** Live sysfs `urbnum` (`URBs/s` & xHCI URB stall detector), link speed guard (`480M High-Speed` vs degraded `12M Full-Speed`), sub-ppm UAC2 `0x81` Q16.16 `Momentary freq` crystal oscillator drift telemetry (`±ppm`), and non-blocking `/dev/kmsg` fault classifier (`-EPROTO`/`-EILSEQ` cable EMI, xHCI iso drops, 5V VBUS drops).
+  - **Smooth PI-PLL `SDM-Link` Pacer & End-to-End Bit-Exact Proof (`H14 + H16`):** Proportional-Integral PLL packet pacer (`±ppm` with sub-nanosecond fractional carry, `0.000 ppm` truncation drift) and mathematical end-to-end **Bit-Perfect Verification** comparing remote `SDM-Link` pre-network `StreamCRC32` (`"SDMV"`) and mastering **FLAC STREAMINFO 128-bit `MD5`** directly against the ALSA DMA write slice.
 
 - **64-Bit DAC Testbench & Automated Rate Sweep**
   - Built-in pure-Go 64-bit signal generator feeding ALSA directly: **Sine** (`20–96000 Hz`), **24-bit AES/Dunn J-Test**, **32-Tone Multitone**, **Pink / White Noise**, channel/phase checks (`Stereo / Left / Right / Invert`), **Native DSD Silence (`0x69`)** and **Native DSD PDM Tone** (DSD64–DSD512).
@@ -107,14 +110,14 @@ make run-dev
 
 ```bash
 # Cross-compile static ARM64 binary (CGO_ENABLED=0) & build .deb via nfpm
-make deb VERSION=0.7.0
-# Output: dist/sdm-ctl_0.7.0_arm64.deb
+make deb VERSION=0.8.0
+# Output: dist/sdm-ctl_0.8.0_arm64.deb
 ```
 
 Install on DietPi / Debian ARM64 (e.g. NanoPi NEO3, Raspberry Pi):
 
 ```bash
-apt install ./sdm-ctl_0.7.0_arm64.deb
+apt install ./sdm-ctl_0.8.0_arm64.deb
 ```
 
 > **Note:** If you previously installed `shairport-sync`, `nqptp`, or `avahi-daemon`, you can safely purge them so ports `5000` and `5353` are exclusively handled by `sdm-ctl`:

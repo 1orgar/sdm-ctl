@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/alicebob/alac"
+	"github.com/sdm-ctl/sdm-ctl/internal/rt"
 )
 
 const (
@@ -87,6 +88,9 @@ func newRTPReceiver(
 
 	_ = audioConn.SetReadBuffer(262144)
 	_ = controlConn.SetReadBuffer(65536)
+	rt.ApplyAudioSocketQoS(audioConn)
+	rt.ApplyAudioSocketQoS(controlConn)
+	rt.ApplyAudioSocketQoS(timingConn)
 
 	var alacDec *alac.Alac
 	if codec == "alac" {

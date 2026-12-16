@@ -3,6 +3,7 @@ package sdmlink
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/sdm-ctl/sdm-ctl/internal/player"
+	"github.com/sdm-ctl/sdm-ctl/internal/rt"
 )
 
 // Backend bridges the built-in SDM-Link receiver to the control plane & Direct ALSA engine.
@@ -25,21 +27,29 @@ type Backend interface {
 	SDMLinkBufferFillPermille() (permille uint16, xrun bool)
 }
 
+// StreamCRCVerifier is an optional Backend extension enabling end-to-end StreamCRC32 verification
+// directly against the ALSA DMA write slice (H16).
+type StreamCRCVerifier interface {
+	VerifySDMLinkStreamCRC(expectedCRC uint32, expectedBytes, substituted uint64) (dmaCRC uint32, matched bool)
+}
+
 // SessionInfo exposes live SDM-Link transport telemetry (Isochronous UDP, TCP, Clock-Hold & Gapless Reconfig).
 type SessionInfo struct {
-	Active      bool   `json:"active"`
-	Transport   string `json:"transport,omitempty"` // "udp-iso" or "tcp"
-	ClockHold   bool   `json:"clock_hold,omitempty"`
-	Client      string `json:"client,omitempty"`
-	StreamName  string `json:"stream_name,omitempty"`
-	Format      string `json:"format,omitempty"`
-	SampleRate  int    `json:"sample_rate,omitempty"`
-	IsDSD       bool   `json:"is_dsd,omitempty"`
-	Segments    uint64 `json:"segments"`
-	Packets     uint64 `json:"packets"`
-	Retransmits uint64 `json:"retransmits"`
-	Substituted uint64 `json:"substituted"`
-	CRCErrors   uint64 `json:"crc_errors"`
+	Active         bool   `json:"active"`
+	Transport      string `json:"transport,omitempty"` // "udp-iso" or "tcp"
+	ClockHold      bool   `json:"clock_hold,omitempty"`
+	Client         string `json:"client,omitempty"`
+	StreamName     string `json:"stream_name,omitempty"`
+	Format         string `json:"format,omitempty"`
+	SampleRate     int    `json:"sample_rate,omitempty"`
+	IsDSD          bool   `json:"is_dsd,omitempty"`
+	Segments       uint64 `json:"segments"`
+	Packets        uint64 `json:"packets"`
+	Retransmits    uint64 `json:"retransmits"`
+	Substituted    uint64 `json:"substituted"`
+	CRCErrors      uint64 `json:"crc_errors"`
+	StreamVerified bool   `json:"stream_verified,omitempty"`
+	StreamCRC32    string `json:"stream_crc32,omitempty"`
 }
 
 type activeUDPSession struct {
@@ -208,6 +218,7 @@ func (s *Server) Start(ctx context.Context) error {
 		}
 	}
 	_ = udpConn.SetReadBuffer(1024 * 1024)
+	rt.ApplyAudioSocketQoS(udpConn)
 
 	udpPort := tcpPort
 	if ua, ok := udpConn.LocalAddr().(*net.UDPAddr); ok && ua.Port > 0 {
@@ -306,11 +317,27 @@ func (s *Server) setClockHoldState(conn net.Conn, active bool) {
 	s.mu.Unlock()
 }
 
+func (s *Server) verifySegmentCRC(conn net.Conn, expectedCRC, pipeCRC uint32, pipeBytes, substituted uint64) (uint32, bool) {
+	actualCRC := pipeCRC
+	matched := (pipeCRC == expectedCRC) && (substituted == 0)
+	if verifier, ok := s.backend.(StreamCRCVerifier); ok {
+		actualCRC, matched = verifier.VerifySDMLinkStreamCRC(expectedCRC, pipeBytes, substituted)
+	}
+	s.mu.Lock()
+	if s.activeConn == conn {
+		s.info.StreamVerified = matched
+		s.info.StreamCRC32 = fmt.Sprintf("0x%08X", actualCRC)
+	}
+	s.mu.Unlock()
+	return actualCRC, matched
+}
+
 func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 		_ = tc.SetReadBuffer(262144)
 	}
+	rt.ApplyAudioSocketQoS(conn)
 	defer conn.Close()
 
 	br := bufio.NewReaderSize(conn, 128*1024)
@@ -482,6 +509,9 @@ func (s *Server) serveTCPSegment(
 	if gaplessReused {
 		ackFlags |= AckGapless
 	}
+	if (hdr.Flags & FlagStreamCRC) != 0 {
+		ackFlags |= AckStreamCRC
+	}
 	if err := WriteAck(conn, AckPacket{AckSeq: 0, BufferFillPermille: 0, StatusFlags: ackFlags}); err != nil {
 		return SessionHeader{}, false
 	}
@@ -502,6 +532,10 @@ func (s *Server) serveTCPSegment(
 	silenceChunk := makeSilenceChunk(frameBytes, int(hdr.SampleRate), isDSD)
 
 	buf := s.tcpPayloadArena[:]
+	var (
+		segCRC   uint32
+		segBytes uint64
+	)
 	for {
 		if ctx.Err() != nil {
 			return SessionHeader{}, false
@@ -514,6 +548,26 @@ func (s *Server) serveTCPSegment(
 
 		if ph.PayloadLen == 0 {
 			switch ph.CRC32 {
+			case CtrlMagicVerify:
+				var crcRaw [4]byte
+				if _, rErr := io.ReadFull(br, crcRaw[:]); rErr != nil {
+					return SessionHeader{}, false
+				}
+				expectedCRC := binary.BigEndian.Uint32(crcRaw[:])
+				dmaCRC, matched := s.verifySegmentCRC(conn, expectedCRC, segCRC, segBytes, 0)
+				segCRC = 0
+				segBytes = 0
+				var okFlag uint16
+				if matched {
+					okFlag = 1
+				}
+				_ = WriteAck(conn, AckPacket{
+					AckSeq:             dmaCRC,
+					BufferFillPermille: okFlag,
+					StatusFlags:        AckOK | AckVerified,
+				})
+				continue
+
 			case CtrlMagicReconfig:
 				nextHdr, readErr := ReadSessionHeader(br)
 				if readErr != nil {
@@ -570,6 +624,8 @@ func (s *Server) serveTCPSegment(
 		if _, err := pw.Write(payload); err != nil {
 			return SessionHeader{}, false
 		}
+		segCRC = crc32.Update(segCRC, crc32.IEEETable, payload)
+		segBytes += uint64(len(payload))
 
 		s.mu.Lock()
 		s.info.Packets++
@@ -624,6 +680,10 @@ func (s *Server) serveUDPIsoSegment(
 	if gaplessReused {
 		ackFlags |= AckGapless
 	}
+	wantStreamCRC := (hdr.Flags & FlagStreamCRC) != 0
+	if wantStreamCRC {
+		ackFlags |= AckStreamCRC
+	}
 	if err := sendCtrlAck(AckPacket{
 		AckSeq:             EncodeHandshakeUDP(sessID, udpPort),
 		BufferFillPermille: 0,
@@ -654,10 +714,16 @@ func (s *Server) serveUDPIsoSegment(
 		holdUntilNs atomic.Int64
 	)
 
+	type udpVerifyReq struct {
+		expectedCRC uint32
+		replyCh     chan AckPacket
+	}
+	verifyCh := make(chan udpVerifyReq, 1)
+
 	holdDurMs := hdr.EffectiveClockHoldMs()
 	silenceChunk := makeSilenceChunk(frameBytes, int(hdr.SampleRate), isDSD)
 
-	// TCP control watcher handles SDMH (Clock-Hold), SDMR (In-Band Reconfig), and EOS!
+	// TCP control watcher handles SDMV (E2E CRC32), SDMH (Clock-Hold), SDMR (In-Band Reconfig), and EOS!
 	go func() {
 		for {
 			ph, err := ReadPacketHeader(br)
@@ -672,6 +738,33 @@ func (s *Server) serveUDPIsoSegment(
 			}
 
 			switch ph.CRC32 {
+			case CtrlMagicVerify:
+				var crcRaw [4]byte
+				if _, rErr := io.ReadFull(br, crcRaw[:]); rErr != nil {
+					ring.MarkEOS()
+					cancel()
+					return
+				}
+				expectedCRC := binary.BigEndian.Uint32(crcRaw[:])
+				waitForUDPTail(ring, ph.Seq, 80*time.Millisecond)
+				req := udpVerifyReq{
+					expectedCRC: expectedCRC,
+					replyCh:     make(chan AckPacket, 1),
+				}
+				select {
+				case verifyCh <- req:
+					ring.wake()
+					select {
+					case ack := <-req.replyCh:
+						_ = sendCtrlAck(ack)
+					case <-segCtx.Done():
+						return
+					}
+				case <-segCtx.Done():
+					return
+				}
+				continue
+
 			case CtrlMagicHold:
 				ms := holdDurMs
 				if ms <= 0 {
@@ -719,7 +812,11 @@ func (s *Server) serveUDPIsoSegment(
 
 	lastAudioAt := time.Now()
 	lastHoldWrite := time.Time{}
-	var chunk [MaxUDPPayload]byte
+	var (
+		chunk    [MaxUDPPayload]byte
+		segCRC   uint32
+		segBytes uint64
+	)
 
 	for {
 		select {
@@ -762,6 +859,8 @@ func (s *Server) serveUDPIsoSegment(
 				if _, err := pw.Write(chunk[:n]); err != nil {
 					return SessionHeader{}, false
 				}
+				segCRC = crc32.Update(segCRC, crc32.IEEETable, chunk[:n])
+				segBytes += uint64(n)
 				wroteRealAudio = true
 				lastAudioAt = time.Now()
 				if holding.Swap(false) {
@@ -782,11 +881,33 @@ func (s *Server) serveUDPIsoSegment(
 			}
 		}
 
-		// Clock-Hold zero-DC silence injection: keeps DAC PLL locked during explicit SDMH pause or inter-track gap!
+		// Fulfill any pending E2E StreamCRC32 verification request once reorder ring is drained into pipe.
+		if ring.BufferedCount() == 0 {
+			select {
+			case req := <-verifyCh:
+				_, _, subst := ring.Stats()
+				dmaCRC, matched := s.verifySegmentCRC(conn, req.expectedCRC, segCRC, segBytes, subst)
+				segCRC = 0
+				segBytes = 0
+				var okFlag uint16
+				if matched {
+					okFlag = 1
+				}
+				req.replyCh <- AckPacket{
+					AckSeq:             dmaCRC,
+					BufferFillPermille: okFlag,
+					StatusFlags:        AckOK | AckUDPIso | AckVerified,
+				}
+			default:
+			}
+		}
+
+		// Clock-Hold zero-DC silence injection: keeps DAC PLL locked during explicit SDMH pause
+		// (or critical ALSA starvation when E2E StreamCRC32 bit-exact proof is not active).
 		if !wroteRealAudio {
 			now := time.Now()
 			isExplicitHold := holding.Load()
-			isAutoHold := holdDurMs > 0 && now.Sub(lastAudioAt) >= 15*time.Millisecond && holdUntilNs.Load() > 0
+			isAutoHold := !wantStreamCRC && holdDurMs > 0 && now.Sub(lastAudioAt) >= 40*time.Millisecond && holdUntilNs.Load() > 0
 			if isExplicitHold || isAutoHold {
 				until := holdUntilNs.Load()
 				if until > 0 && now.UnixNano() > until {
@@ -795,7 +916,11 @@ func (s *Server) serveUDPIsoSegment(
 					}
 				} else if now.Sub(lastHoldWrite) >= 10*time.Millisecond {
 					fill, _ := s.backend.SDMLinkBufferFillPermille()
-					if fill < 700 {
+					maxFill := uint16(700)
+					if !isExplicitHold {
+						maxFill = 150
+					}
+					if fill < maxFill {
 						if _, err := pw.Write(silenceChunk); err != nil {
 							return SessionHeader{}, false
 						}

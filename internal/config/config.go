@@ -24,11 +24,13 @@ type Config struct {
 	DisableSlimProto  bool
 	StopLocal         bool
 
-	// Purist Hardware & Appliance defaults (H2, H3, H4, H6).
-	ZeroDiskWrite    bool // H3: hold runtime config mutations in RAM with 0 flash writes
-	DisableDarkGate  bool // H2: disable Dark-Hardware Gate (LED/USB-PM/writeback suppression)
-	DisableGCFreeze  bool // H6: disable headless Go GC Freeze during playback
-	DefaultClockHold int  // H4: universal ALSA DAC Clock-Hold duration in seconds (default 5)
+	// Purist Hardware & Appliance defaults (H2, H3, H4, H6, H11, H15).
+	ZeroDiskWrite      bool // H3: hold runtime config mutations in RAM with 0 flash writes
+	DisableDarkGate    bool // H2/H9/H10: disable Dark-Hardware Gate, C-State Lock & Core Shield
+	DisableGCFreeze    bool // H6: disable headless Go GC Freeze during playback
+	DisableQuietPHY    bool // H11: disable 802.3az EEE LPI suppression on physical Ethernet NICs
+	DisableAltsetGuard bool // H15: disable DSD/PCM UAC2 Altset transition guard
+	DefaultClockHold   int  // H4: universal ALSA DAC Clock-Hold duration in seconds (default 5)
 
 	// Built-in SDM-Link CLI sender & RFC compliance verifier flags.
 	SendSDMLink   string // target host:port or "auto" (e.g. "192.168.1.50:49153")
@@ -89,8 +91,10 @@ func ParseFlags(args []string) (Config, error) {
 	fs.BoolVar(&cfg.DisableSlimProto, "no-slimproto", false, "Disable built-in Music Assistant / SlimProto client")
 	fs.BoolVar(&cfg.StopLocal, "stop-local", false, "Send stop signal to local sdm-ctl daemon and exit")
 	fs.BoolVar(&cfg.ZeroDiskWrite, "zero-disk-write", cfg.ZeroDiskWrite, "RAM-only runtime mode: perform 0 flash writes unless explicitly committed")
-	fs.BoolVar(&cfg.DisableDarkGate, "no-dark-gate", false, "Disable Dark-Hardware Gate (board LED blanking, USB PM lock, writeback deferral)")
+	fs.BoolVar(&cfg.DisableDarkGate, "no-dark-gate", false, "Disable Dark-Hardware Gate (board LED blanking, USB PM lock, C-state & Core Shield)")
 	fs.BoolVar(&cfg.DisableGCFreeze, "no-gc-freeze", false, "Disable headless Go GC Freeze during active audio streaming")
+	fs.BoolVar(&cfg.DisableQuietPHY, "no-quiet-phy", false, "Disable Quiet-PHY 802.3az Energy-Efficient Ethernet LPI suppression")
+	fs.BoolVar(&cfg.DisableAltsetGuard, "no-altset-guard", false, "Disable clickless DSD/PCM UAC2 Altset transition guard")
 	fs.IntVar(&cfg.DefaultClockHold, "clock-hold-sec", cfg.DefaultClockHold, "Universal ALSA DAC PLL Clock-Hold window in seconds (0=off)")
 
 	fs.StringVar(&cfg.SendSDMLink, "send-sdm-link", "", "Sender mode: stream file/stdin over SDM-Link to host:port (or 'auto') and exit")
