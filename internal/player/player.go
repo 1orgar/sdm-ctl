@@ -144,7 +144,7 @@ func (p *Player) MeasuredDMARateHz() float64 {
 
 // VerifySDMLinkCRC32 verifies the remote SDM-Link sender's pre-network StreamCRC32 against the local ALSA DMA CRC32 (H16).
 func (p *Player) VerifySDMLinkCRC32(expectedCRC uint32, expectedBytes, substituted uint64) (uint32, bool) {
-	return p.bitProof.verifyExternalCRC(expectedCRC, expectedBytes, substituted, 80*time.Millisecond)
+	return p.bitProof.verifyExternalCRC(expectedCRC, expectedBytes, substituted, 600*time.Millisecond)
 }
 
 func computeExpectedALSAFrames(info StreamInfo, alsaRate int) int64 {
@@ -1267,8 +1267,10 @@ func (p *Player) playRawFrameLoop(
 	p.mu.Unlock()
 
 	chunkFrames := sink.PeriodFrames()
-	if chunkFrames <= 0 || chunkFrames > 32768 {
+	if chunkFrames <= 0 {
 		chunkFrames = 2048
+	} else if chunkFrames > 32768 {
+		chunkFrames = 32768
 	}
 
 	inFrameBytes := BytesPerSample(reqFmt) * channels
@@ -1424,8 +1426,10 @@ func (p *Player) playTestbenchLoop(ctx context.Context, done chan struct{}, opts
 	p.mu.Unlock()
 
 	chunkFrames := sink.PeriodFrames()
-	if chunkFrames <= 0 || chunkFrames > 32768 {
+	if chunkFrames <= 0 {
 		chunkFrames = 2048
+	} else if chunkFrames > 32768 {
+		chunkFrames = 32768
 	}
 	buf := p.dmaBufIn(chunkFrames * sink.FrameBytes())
 	var totalFrames uint64

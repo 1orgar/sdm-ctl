@@ -61,8 +61,7 @@ type activeUDPSession struct {
 }
 
 type openALSAPipe struct {
-	pr         *io.PipeReader
-	pw         *io.PipeWriter
+	rp         *sdmRingPipe
 	alsaFmt    uint32
 	channels   int
 	sampleRate uint32
@@ -70,20 +69,16 @@ type openALSAPipe struct {
 }
 
 func (p *openALSAPipe) closeEOF() {
-	if p.pw != nil {
-		_ = p.pw.Close()
-		p.pw = nil
+	if p.rp != nil {
+		p.rp.CloseEOF()
+		p.rp = nil
 	}
 }
 
 func (p *openALSAPipe) closeAbort() {
-	if p.pw != nil {
-		_ = p.pw.Close()
-		p.pw = nil
-	}
-	if p.pr != nil {
-		_ = p.pr.Close()
-		p.pr = nil
+	if p.rp != nil {
+		p.rp.CloseAbort()
+		p.rp = nil
 	}
 }
 
@@ -217,7 +212,7 @@ func (s *Server) Start(ctx context.Context) error {
 			return fmt.Errorf("sdm-link udp listen: %w", err)
 		}
 	}
-	_ = udpConn.SetReadBuffer(1024 * 1024)
+	_ = udpConn.SetReadBuffer(4 * 1024 * 1024)
 	rt.ApplyAudioSocketQoS(udpConn)
 
 	udpPort := tcpPort
@@ -335,7 +330,7 @@ func (s *Server) verifySegmentCRC(conn net.Conn, expectedCRC, pipeCRC uint32, pi
 func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
-		_ = tc.SetReadBuffer(262144)
+		_ = tc.SetReadBuffer(1024 * 1024)
 	}
 	rt.ApplyAudioSocketQoS(conn)
 	defer conn.Close()
@@ -427,7 +422,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 
 		// True Gapless check: if ALSA pipe is already open with identical hardware parameters, keep DAC clock locked!
 		gaplessReused := false
-		if pipe.pw != nil &&
+		if pipe.rp != nil &&
 			pipe.alsaFmt == alsaFmt &&
 			pipe.channels == int(curHdr.Channels) &&
 			pipe.sampleRate == curHdr.SampleRate &&
@@ -435,17 +430,15 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			gaplessReused = true
 		} else {
 			pipe.closeEOF()
-			pr, pw := io.Pipe()
-			if err := s.backend.StartSDMLinkStream(title, inputPath, pr, alsaFmt, int(curHdr.Channels), int(curHdr.SampleRate), isDSD); err != nil {
-				_ = pw.Close()
-				_ = pr.Close()
+			rp := newSDMRingPipe(sdmPipeRingBytes)
+			if err := s.backend.StartSDMLinkStream(title, inputPath, rp, alsaFmt, int(curHdr.Channels), int(curHdr.SampleRate), isDSD); err != nil {
+				rp.CloseAbort()
 				s.logger.Error("SDM-Link start ALSA failed", "err", err)
 				_ = WriteAck(conn, AckPacket{StatusFlags: AckRejected})
 				return
 			}
 			pipe = openALSAPipe{
-				pr:         pr,
-				pw:         pw,
+				rp:         rp,
 				alsaFmt:    alsaFmt,
 				channels:   int(curHdr.Channels),
 				sampleRate: curHdr.SampleRate,
@@ -470,9 +463,9 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			hasNext bool
 		)
 		if wantUDPIso {
-			nextHdr, hasNext = s.serveUDPIsoSegment(ctx, conn, br, pipe.pw, curHdr, alsaFmt, isDSD, checkCRC, gaplessReused, uint16(udpPort), title)
+			nextHdr, hasNext = s.serveUDPIsoSegment(ctx, conn, br, pipe.rp, curHdr, alsaFmt, isDSD, checkCRC, gaplessReused, uint16(udpPort), title)
 		} else {
-			nextHdr, hasNext = s.serveTCPSegment(ctx, conn, br, pipe.pw, curHdr, alsaFmt, isDSD, checkCRC, gaplessReused, title)
+			nextHdr, hasNext = s.serveTCPSegment(ctx, conn, br, pipe.rp, curHdr, alsaFmt, isDSD, checkCRC, gaplessReused, title)
 		}
 
 		// Accumulate finished UDP segment counters into persistent SessionInfo before moving to next segment.
@@ -499,7 +492,7 @@ func (s *Server) serveTCPSegment(
 	ctx context.Context,
 	conn net.Conn,
 	br *bufio.Reader,
-	pw *io.PipeWriter,
+	pw *sdmRingPipe,
 	hdr SessionHeader,
 	alsaFmt uint32,
 	isDSD, checkCRC, gaplessReused bool,
@@ -650,7 +643,7 @@ func (s *Server) serveUDPIsoSegment(
 	ctx context.Context,
 	conn net.Conn,
 	br *bufio.Reader,
-	pw *io.PipeWriter,
+	pw *sdmRingPipe,
 	hdr SessionHeader,
 	alsaFmt uint32,
 	isDSD, checkCRC, gaplessReused bool,
@@ -660,7 +653,7 @@ func (s *Server) serveUDPIsoSegment(
 	sessID := s.allocSessionID()
 	frameBytes := player.BytesPerSample(alsaFmt) * int(hdr.Channels)
 	ring := s.reusableRing
-	ring.Reset(isDSD, OptimalUDPPayloadBytes(frameBytes))
+	ring.ResetForStream(isDSD, OptimalUDPPayloadBytes(frameBytes), int(hdr.SampleRate), frameBytes)
 
 	us := &activeUDPSession{
 		id:       sessID,
@@ -813,10 +806,27 @@ func (s *Server) serveUDPIsoSegment(
 	lastAudioAt := time.Now()
 	lastHoldWrite := time.Time{}
 	var (
-		chunk    [MaxUDPPayload]byte
+		batchBuf [65536]byte // coalesce up to 48 UDP datagrams (8,064 stereo DSD frames) per lock/write!
 		segCRC   uint32
 		segBytes uint64
 	)
+
+	effectiveFillPermille := func() (uint16, bool) {
+		fill, xrun := s.backend.SDMLinkBufferFillPermille()
+		// Account for bytes queued in the 1 MiB decoupled pipe (especially while ALSA is in PREPARED pre-start).
+		if pipeBytes := pw.BufferedBytes(); pipeBytes > 0 && frameBytes > 0 && hdr.SampleRate > 0 {
+			nomBufBytes := (int(hdr.SampleRate) * frameBytes * 240) / 1000
+			if nomBufBytes > 0 {
+				pipePermille := (pipeBytes * 1000) / nomBufBytes
+				total := int(fill) + pipePermille
+				if total > 1000 {
+					total = 1000
+				}
+				fill = uint16(total)
+			}
+		}
+		return fill, xrun
+	}
 
 	for {
 		select {
@@ -827,8 +837,16 @@ func (s *Server) serveUDPIsoSegment(
 			return nh, ok
 
 		case <-beaconTicker.C:
+			reconfigMu.Lock()
+			reconfiguring := hasReconfig
+			reconfigMu.Unlock()
+			if reconfiguring {
+				// Suppress late periodic SACK beacons once In-Band SDMR has arrived on TCP so
+				// the next segment's Handshake SACK is never preceded by a stale beacon.
+				break
+			}
 			lastSeq, _, _ := ring.Stats()
-			fill, xrun := s.backend.SDMLinkBufferFillPermille()
+			fill, xrun := effectiveFillPermille()
 			flags := AckOK | AckUDPIso
 			if xrun {
 				flags |= AckXRUN
@@ -847,7 +865,7 @@ func (s *Server) serveUDPIsoSegment(
 
 		wroteRealAudio := false
 		for {
-			n, nackSeq, nackCnt, done := ring.Pop(chunk[:])
+			n, nackSeq, nackCnt, done := ring.PopBatch(batchBuf[:])
 			if nackCnt > 0 {
 				_ = sendCtrlAck(AckPacket{
 					AckSeq:             nackSeq,
@@ -856,10 +874,10 @@ func (s *Server) serveUDPIsoSegment(
 				})
 			}
 			if n > 0 {
-				if _, err := pw.Write(chunk[:n]); err != nil {
+				if _, err := pw.Write(batchBuf[:n]); err != nil {
 					return SessionHeader{}, false
 				}
-				segCRC = crc32.Update(segCRC, crc32.IEEETable, chunk[:n])
+				segCRC = crc32.Update(segCRC, crc32.IEEETable, batchBuf[:n])
 				segBytes += uint64(n)
 				wroteRealAudio = true
 				lastAudioAt = time.Now()

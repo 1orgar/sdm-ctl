@@ -58,11 +58,11 @@ func ComputeMicroSliceFrames(rate, periodFrames int) int {
 func BufferTargets(preset string) (periodMs int, periods int) {
 	switch preset {
 	case BufferPresetLow:
-		return 10, 4
+		return 10, 4 // ~40 ms total (4 x 10 ms)
 	case BufferPresetSafe:
-		return 100, 5
+		return 25, 20 // ~500 ms total (20 x 25 ms, fits 256 KB DMA arena even at DSD512)
 	default:
-		return 50, 4
+		return 20, 12 // ~240 ms total (12 x 20 ms, ~120 ms pre-start hardware cushion)
 	}
 }
 

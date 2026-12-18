@@ -42,6 +42,7 @@ type linuxALSASink struct {
 	frameBytes   int
 	periodFrames int
 	bufferFrames int
+	startFrames  uint64
 	boundary     uint64
 	ioMode       string
 
@@ -114,15 +115,26 @@ func openALSASinkWithAccess(cfg SinkConfig, accessMode uint32, modeLabel string)
 
 	hwPinned := hw
 	hwPinned.RMask = 0xFFFFFFFF
-	hwPinned.setIntervalRange(hwParamPeriodSize, wantPeriod, maxPeriod)
-	hwPinned.setIntervalRange(hwParamBufferSize, wantBuf, maxBuf)
+	maxWantPeriod := clampU32(wantPeriod*2, wantPeriod, maxPeriod)
+	maxWantBuf := clampU32(wantBuf+wantPeriod*2, wantBuf, maxBuf)
+	hwPinned.setIntervalRange(hwParamPeriodSize, wantPeriod, maxWantPeriod)
+	hwPinned.setIntervalRange(hwParamBufferSize, wantBuf, maxWantBuf)
 
 	if err := ioctlPtr(fd, ioctlPCMHWParams, unsafe.Pointer(&hwPinned)); err != nil {
-		hw.RMask = 0xFFFFFFFF
-		if err2 := ioctlPtr(fd, ioctlPCMHWParams, unsafe.Pointer(&hw)); err2 != nil {
-			return nil, fmt.Errorf("alsa hw_params (%s %s @ %dHz): %w", modeLabel, FormatName(cfg.Format), cfg.Rate, err2)
+		// Fallback 1: relax upper bounds if the USB driver requires a specific power-of-two/URB multiple.
+		hwWide := hw
+		hwWide.RMask = 0xFFFFFFFF
+		hwWide.setIntervalRange(hwParamPeriodSize, wantPeriod, maxPeriod)
+		hwWide.setIntervalRange(hwParamBufferSize, wantBuf, maxBuf)
+		if errWide := ioctlPtr(fd, ioctlPCMHWParams, unsafe.Pointer(&hwWide)); errWide == nil {
+			hwPinned = hwWide
+		} else {
+			hw.RMask = 0xFFFFFFFF
+			if err2 := ioctlPtr(fd, ioctlPCMHWParams, unsafe.Pointer(&hw)); err2 != nil {
+				return nil, fmt.Errorf("alsa hw_params (%s %s @ %dHz): %w", modeLabel, FormatName(cfg.Format), cfg.Rate, err2)
+			}
+			hwPinned = hw
 		}
-		hwPinned = hw
 	}
 
 	actualPeriod, _ := hwPinned.getInterval(hwParamPeriodSize)
@@ -134,12 +146,25 @@ func openALSASinkWithAccess(cfg SinkConfig, accessMode uint32, modeLabel string)
 		actualBuf = actualPeriod * 4
 	}
 
+	// Build a 50% pre-start DMA cushion (clamped to <= 120 ms max start delay on oversized driver buffers)
+	// so real-time 1.000x live modulators (AMR DSD128-DSD512) never ride on the razor's edge of 1 period!
+	startFrames := uint64(actualBuf / 2)
+	if maxStart := uint64((int64(cfg.Rate) * 120) / 1000); maxStart > uint64(actualPeriod*2) && startFrames > maxStart {
+		startFrames = maxStart
+	}
+	if minStart := uint64(actualPeriod * 2); minStart <= uint64(actualBuf) && startFrames < minStart {
+		startFrames = minStart
+	}
+	if startFrames == 0 || startFrames > uint64(actualBuf) {
+		startFrames = uint64(actualPeriod)
+	}
+
 	sw := sndPCMSWParams{
 		TStampMode:     1,
 		PeriodStep:     1,
 		AvailMin:       uint64(actualPeriod),
 		XferAlign:      1,
-		StartThreshold: uint64(actualPeriod),
+		StartThreshold: startFrames,
 		StopThreshold:  uint64(actualBuf),
 	}
 	if err := ioctlPtr(fd, ioctlPCMSWParams, unsafe.Pointer(&sw)); err != nil {
@@ -175,6 +200,7 @@ func openALSASinkWithAccess(cfg SinkConfig, accessMode uint32, modeLabel string)
 		frameBytes:   frameBytes,
 		periodFrames: int(actualPeriod),
 		bufferFrames: int(actualBuf),
+		startFrames:  startFrames,
 		boundary:     boundary,
 		ioMode:       modeLabel,
 		mmapBuf:      mmapBuf,
@@ -378,8 +404,12 @@ func (s *linuxALSASink) writeFramesMMAP(buf []byte, frames int) error {
 			return fmt.Errorf("alsa mmap commit sync_ptr: %w", err)
 		}
 
-		// Start playback once start threshold (1 period) is filled in PREPARED state.
-		if sp.State == sndPCMStatePrepared && s.applPtr >= uint64(s.periodFrames) {
+		// Start playback once start threshold cushion is filled in PREPARED state.
+		thresh := s.startFrames
+		if thresh == 0 {
+			thresh = uint64(s.periodFrames)
+		}
+		if sp.State == sndPCMStatePrepared && s.applPtr >= thresh {
 			if err := ioctlNoArg(fd, ioctlPCMStart); err != nil && !errors.Is(err, syscall.EBADFD) {
 				return fmt.Errorf("alsa mmap start: %w", err)
 			}
@@ -431,6 +461,9 @@ func (s *linuxALSASink) Drain() error {
 	defer s.mu.Unlock()
 	if s.closed {
 		return nil
+	}
+	if s.mmapBuf != nil && s.applPtr > 0 {
+		_ = ioctlNoArg(s.fd, ioctlPCMStart)
 	}
 	return ioctlNoArg(s.fd, ioctlPCMDrain)
 }
