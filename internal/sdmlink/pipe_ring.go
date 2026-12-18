@@ -5,7 +5,7 @@ import (
 	"sync"
 )
 
-const sdmPipeRingBytes = 1024 * 1024 // 1 MiB decoupled ring (~185 ms @ DSD512, ~370 ms @ DSD256, ~740 ms @ DSD128)
+const sdmPipeRingBytes = 4 * 1024 * 1024 // 4 MiB decoupled ring (~742 ms @ DSD512, ~1.48 s @ DSD256, ~2.97 s @ DSD128)
 
 // sdmRingPipe decouples the high-rate network packet receiver (4,200 pkt/s at DSD512)
 // from the SCHED_FIFO ALSA DMA writer thread, eliminating 4,000+ synchronous io.Pipe context switches/sec

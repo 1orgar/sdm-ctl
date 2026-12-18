@@ -813,16 +813,26 @@ func (s *Server) serveUDPIsoSegment(
 
 	effectiveFillPermille := func() (uint16, bool) {
 		fill, xrun := s.backend.SDMLinkBufferFillPermille()
-		// Account for bytes queued in the 1 MiB decoupled pipe (especially while ALSA is in PREPARED pre-start).
+		// Account smoothly for bytes queued in the 4 MiB decoupled pipe:
+		// - During PREPARED pre-start (fill == 0), map pipe occupancy onto 0..500‰ of a nominal 280 ms ALSA buffer.
+		// - During RUNNING burst absorption (fill > 0), map pipe occupancy smoothly onto the remaining (fill..1000‰) headroom.
 		if pipeBytes := pw.BufferedBytes(); pipeBytes > 0 && frameBytes > 0 && hdr.SampleRate > 0 {
-			nomBufBytes := (int(hdr.SampleRate) * frameBytes * 240) / 1000
-			if nomBufBytes > 0 {
-				pipePermille := (pipeBytes * 1000) / nomBufBytes
-				total := int(fill) + pipePermille
-				if total > 1000 {
-					total = 1000
+			if fill == 0 {
+				nomBufBytes := (int(hdr.SampleRate) * frameBytes * 280) / 1000
+				if nomBufBytes > 0 {
+					pre := (pipeBytes * 1000) / nomBufBytes
+					if pre > 500 {
+						pre = 500
+					}
+					fill = uint16(pre)
 				}
-				fill = uint16(total)
+			} else if fill < 1000 {
+				headroom := 1000 - int(fill)
+				extra := (pipeBytes * headroom) / (sdmPipeRingBytes / 2)
+				if extra > headroom {
+					extra = headroom
+				}
+				fill = uint16(int(fill) + extra)
 			}
 		}
 		return fill, xrun
@@ -964,17 +974,18 @@ func waitForUDPTail(ring *udpReorderRing, targetEOSSeq uint32, maxWait time.Dura
 	}
 }
 
-// makeSilenceChunk builds ~10ms of frame-aligned clickless silence (0x69 for Native DSD, 0x00 for PCM).
+// makeSilenceChunk builds ~25ms of frame-aligned clickless silence (0x69 for Native DSD, 0x00 for PCM)
+// so 10-15ms Clock-Hold ticks easily outpace DSD512/DSD1024 consumption without underruns during SDMH pause.
 func makeSilenceChunk(frameBytes, sampleRate int, isDSD bool) []byte {
 	if frameBytes <= 0 {
 		frameBytes = 8
 	}
-	frames := sampleRate / 100 // ~10ms
+	frames := sampleRate / 40 // ~25ms (e.g. 17,640 frames at DSD512)
 	if frames < 168 {
 		frames = 168
 	}
-	if frames > 8192 {
-		frames = 8192
+	if frames > 32768 {
+		frames = 32768
 	}
 	buf := make([]byte, frames*frameBytes)
 	if isDSD {

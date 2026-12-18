@@ -144,7 +144,7 @@ func (p *Player) MeasuredDMARateHz() float64 {
 
 // VerifySDMLinkCRC32 verifies the remote SDM-Link sender's pre-network StreamCRC32 against the local ALSA DMA CRC32 (H16).
 func (p *Player) VerifySDMLinkCRC32(expectedCRC uint32, expectedBytes, substituted uint64) (uint32, bool) {
-	return p.bitProof.verifyExternalCRC(expectedCRC, expectedBytes, substituted, 600*time.Millisecond)
+	return p.bitProof.verifyExternalCRC(expectedCRC, expectedBytes, substituted, 1200*time.Millisecond)
 }
 
 func computeExpectedALSAFrames(info StreamInfo, alsaRate int) int64 {
