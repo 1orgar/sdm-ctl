@@ -134,8 +134,10 @@ func main() {
 		directPlayer,
 	)
 
-	// Automatically lock process pages in physical RAM (H9) and isolate Ethernet & USB IRQs away from the RT audio core.
+	// Mandatory process-wide CPU housekeeping confinement + mlockall (H9) + Ethernet/USB IRQ core isolation.
 	if !cfg.DryRun {
+		procPinned, hkCPUs, gmp, pinnedTasks := rt.PinProcessHousekeeping(logger)
+		svc.Scope().SetProcessPinStatus(procPinned, hkCPUs, gmp, pinnedTasks)
 		memLocked := rt.LockProcessMemory(logger)
 		svc.Scope().SetMemLocked(memLocked)
 		ethIRQs, usbIRQs, gov := rt.OptimizeSystemIRQs(logger)
@@ -175,6 +177,8 @@ func main() {
 	} else {
 		sdmLinkPort = sdmLinkSrv.Port()
 		sdmLinkUDPPort = sdmLinkSrv.UDPPort()
+		netCore, netTID := sdmLinkSrv.NetRTInfo()
+		svc.Scope().SetNetThreadRTStatus(netCore, netTID)
 	}
 	svc.SetSDMLinkHooks(sdmLinkSrv.StatusString, sdmLinkSrv.SessionInfo, sdmLinkSrv.DisconnectActiveSession)
 

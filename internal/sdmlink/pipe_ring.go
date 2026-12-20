@@ -1,8 +1,11 @@
 package sdmlink
 
 import (
+	"context"
 	"io"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
 const sdmPipeRingBytes = 4 * 1024 * 1024 // 4 MiB decoupled ring (~742 ms @ DSD512, ~1.48 s @ DSD256, ~2.97 s @ DSD128)
@@ -11,6 +14,7 @@ const sdmPipeRingBytes = 4 * 1024 * 1024 // 4 MiB decoupled ring (~742 ms @ DSD5
 // from the SCHED_FIFO ALSA DMA writer thread, eliminating 4,000+ synchronous io.Pipe context switches/sec
 // and absorbing packets seamlessly during 80-150 ms USB UAC2 Altset transitions.
 type sdmRingPipe struct {
+	inUse    atomic.Bool
 	mu       sync.Mutex
 	notEmpty *sync.Cond
 	notFull  *sync.Cond
@@ -103,7 +107,11 @@ func (p *sdmRingPipe) Read(dst []byte) (int, error) {
 	}
 	p.rPos = (p.rPos + toCopy) % capLen
 	p.count -= toCopy
-	p.notFull.Signal()
+	if p.count == 0 {
+		p.notFull.Broadcast()
+	} else {
+		p.notFull.Signal()
+	}
 	return toCopy, nil
 }
 
@@ -133,10 +141,74 @@ func (p *sdmRingPipe) CloseAbort() {
 	p.mu.Unlock()
 }
 
+// TryClaimReusable claims and resets a pre-allocated sdmRingPipe if its previous reader has exited,
+// avoiding 4 MiB heap allocations across track transitions!
+func (p *sdmRingPipe) TryClaimReusable() bool {
+	if !p.inUse.CompareAndSwap(false, true) {
+		return false
+	}
+	p.mu.Lock()
+	p.rPos = 0
+	p.wPos = 0
+	p.count = 0
+	p.eof = false
+	p.aborted = false
+	p.mu.Unlock()
+	return true
+}
+
+// ReleaseReusable marks a pre-allocated sdmRingPipe available for reuse once its ALSA reader exits.
+func (p *sdmRingPipe) ReleaseReusable() {
+	p.inUse.Store(false)
+}
+
+type reusablePipeReader struct {
+	rp       *sdmRingPipe
+	released atomic.Bool
+}
+
+func (r *reusablePipeReader) releaseOnce() {
+	if r.released.CompareAndSwap(false, true) && r.rp != nil {
+		r.rp.ReleaseReusable()
+	}
+}
+
+func (r *reusablePipeReader) Read(dst []byte) (int, error) {
+	n, err := r.rp.Read(dst)
+	if err != nil {
+		r.releaseOnce()
+	}
+	return n, err
+}
+
+func (r *reusablePipeReader) Close() error {
+	err := r.rp.Close()
+	r.releaseOnce()
+	return err
+}
+
 // BufferedBytes returns the number of unread audio bytes currently queued in the pipe.
 func (p *sdmRingPipe) BufferedBytes() int {
 	p.mu.Lock()
 	n := p.count
 	p.mu.Unlock()
 	return n
+}
+
+// WaitDrained waits up to maxWait for all queued bytes to be consumed by the ALSA reader,
+// returning early if ctx is cancelled, the pipe is aborted, or abortIf() returns true.
+func (p *sdmRingPipe) WaitDrained(ctx context.Context, maxWait time.Duration, abortIf func() bool) bool {
+	deadline := time.Now().Add(maxWait)
+	for {
+		p.mu.Lock()
+		done := p.count == 0 || p.aborted
+		p.mu.Unlock()
+		if done {
+			return true
+		}
+		if ctx.Err() != nil || (abortIf != nil && abortIf()) || time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(4 * time.Millisecond)
+	}
 }

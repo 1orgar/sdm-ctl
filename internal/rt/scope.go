@@ -14,19 +14,107 @@ import (
 
 const latencyWindowSize = 128
 
-// RTStatus describes the active real-time thread & IRQ isolation configuration.
+// CoreLayout defines strict CPU core partitioning across Housekeeping, Network Ingress, USB xHCI IRQs, and ALSA DMA.
+type CoreLayout struct {
+	NumCPUs           int
+	HousekeepingMask  uint64
+	HousekeepingCount int
+	HousekeepingCPUs  string
+	EthIRQCore        int
+	NetThreadCore     int
+	USBIRQCore        int
+	AudioCore         int
+}
+
+// ComputeCoreLayout partitions CPU cores to eliminate cross-core scheduling & IRQ jitter:
+//   - On 4+ core SBCs (e.g. NanoPi NEO3 4x Cortex-A53):
+//     CPU 0..(N-3) = Go runtime housekeeping + eth0 IRQ (CPU 0) + SDM-Link UDP RT ingress (CPU 1)
+//     CPU N-2      = Dedicated USB 2.0 xHCI 125us isochronous IRQ core (evicted from Go housekeeping!)
+//     CPU N-1      = 100% exclusive isolated ALSA DMA SCHED_FIFO 85 core
+//   - On 3-core: CPU 0 = Housekeeping/Net, CPU 1 = USB IRQ, CPU 2 = ALSA DMA
+//   - On 2-core: CPU 0 = Housekeeping/Net/USB, CPU 1 = ALSA DMA
+func ComputeCoreLayout(numCPUs int) CoreLayout {
+	if numCPUs <= 1 {
+		return CoreLayout{
+			NumCPUs:           1,
+			HousekeepingMask:  0x1,
+			HousekeepingCount: 1,
+			HousekeepingCPUs:  "0",
+			EthIRQCore:        0,
+			NetThreadCore:     0,
+			USBIRQCore:        0,
+			AudioCore:         0,
+		}
+	}
+	if numCPUs == 2 {
+		return CoreLayout{
+			NumCPUs:           2,
+			HousekeepingMask:  0x1,
+			HousekeepingCount: 1,
+			HousekeepingCPUs:  "0",
+			EthIRQCore:        0,
+			NetThreadCore:     0,
+			USBIRQCore:        0,
+			AudioCore:         1,
+		}
+	}
+	if numCPUs == 3 {
+		return CoreLayout{
+			NumCPUs:           3,
+			HousekeepingMask:  0x1,
+			HousekeepingCount: 1,
+			HousekeepingCPUs:  "0",
+			EthIRQCore:        0,
+			NetThreadCore:     0,
+			USBIRQCore:        1,
+			AudioCore:         2,
+		}
+	}
+	hkCount := numCPUs - 2
+	if hkCount > 60 {
+		hkCount = 60
+	}
+	hkMask := (uint64(1) << uint(hkCount)) - 1
+	hkLabel := fmt.Sprintf("0-%d", hkCount-1)
+	if hkCount == 1 {
+		hkLabel = "0"
+	}
+	netCore := 1
+	if hkCount < 2 {
+		netCore = 0
+	}
+	return CoreLayout{
+		NumCPUs:           numCPUs,
+		HousekeepingMask:  hkMask,
+		HousekeepingCount: hkCount,
+		HousekeepingCPUs:  hkLabel,
+		EthIRQCore:        0,
+		NetThreadCore:     netCore,
+		USBIRQCore:        numCPUs - 2,
+		AudioCore:         numCPUs - 1,
+	}
+}
+
+// RTStatus describes the active real-time process/thread & IRQ isolation configuration.
 type RTStatus struct {
-	Enabled       bool   `json:"enabled"`
-	Policy        string `json:"policy"` // "SCHED_FIFO", "NICE", "SCHED_OTHER"
-	Priority      int    `json:"priority"`
-	AudioCore     int    `json:"audio_core"`
-	NumCPUs       int    `json:"num_cpus"`
-	AudioTID      int    `json:"audio_tid"`
-	PinnedEthIRQs int    `json:"pinned_eth_irqs"`
-	PinnedUSBIRQs int    `json:"pinned_usb_irqs"`
-	Governor      string `json:"governor"`
-	MemLocked     bool   `json:"mem_locked"`
-	Note          string `json:"note,omitempty"`
+	Enabled          bool   `json:"enabled"`
+	ProcessPinned    bool   `json:"process_pinned"`
+	HousekeepingCPUs string `json:"housekeeping_cpus,omitempty"`
+	GOMAXPROCS       int    `json:"gomaxprocs,omitempty"`
+	Policy           string `json:"policy"` // "SCHED_FIFO", "NICE", "SCHED_OTHER"
+	Priority         int    `json:"priority"`
+	AudioCore        int    `json:"audio_core"`
+	USBIRQCore       int    `json:"usb_irq_core"`
+	NetCore          int    `json:"net_core"`
+	NumCPUs          int    `json:"num_cpus"`
+	AudioTID         int    `json:"audio_tid"`
+	NetTID           int    `json:"net_tid,omitempty"`
+	PinnedTasks      int    `json:"pinned_tasks,omitempty"`
+	PinnedEthIRQs    int    `json:"pinned_eth_irqs"`
+	PinnedUSBIRQs    int    `json:"pinned_usb_irqs"`
+	Governor         string `json:"governor"`
+	MemLocked        bool   `json:"mem_locked"`
+	Note             string `json:"note,omitempty"`
 }
 
 // ScopeSnapshot is the real-time determinism & USB/kernel health payload sent via SSE.
@@ -69,6 +157,7 @@ type DeterminismScope struct {
 	maxJitterUs      int64
 	maxReadWaitUs    int64
 	expectedPeriodUs int64
+	lastPeriodAt     time.Time
 
 	lastSampleTime time.Time
 	lastVolCtx     int64
@@ -87,11 +176,15 @@ type DeterminismScope struct {
 
 // NewDeterminismScope constructs a new kernel/USB latency & determinism tracker.
 func NewDeterminismScope() *DeterminismScope {
+	layout := ComputeCoreLayout(runtime.NumCPU())
 	return &DeterminismScope{
 		rtStatus: RTStatus{
-			Policy:    "SCHED_OTHER",
-			AudioCore: AudioCoreIndex(),
-			NumCPUs:   runtime.NumCPU(),
+			Policy:           "SCHED_OTHER",
+			HousekeepingCPUs: layout.HousekeepingCPUs,
+			AudioCore:        layout.AudioCore,
+			USBIRQCore:       layout.USBIRQCore,
+			NetCore:          layout.NetThreadCore,
+			NumCPUs:          layout.NumCPUs,
 		},
 		xrunBlame: "none",
 	}
@@ -100,11 +193,27 @@ func NewDeterminismScope() *DeterminismScope {
 // AudioCoreIndex returns the dedicated CPU core chosen for ALSA DMA audio writes.
 // On multi-core SBCs (e.g. 4-core NanoPi NEO3), core NumCPU()-1 is isolated for audio.
 func AudioCoreIndex() int {
-	n := runtime.NumCPU()
-	if n <= 1 {
-		return 0
+	return ComputeCoreLayout(runtime.NumCPU()).AudioCore
+}
+
+// SetProcessPinStatus records mandatory process-wide housekeeping core confinement applied at startup.
+func (s *DeterminismScope) SetProcessPinStatus(pinned bool, hkCPUs string, gomaxprocs, pinnedTasks int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rtStatus.ProcessPinned = pinned
+	if hkCPUs != "" {
+		s.rtStatus.HousekeepingCPUs = hkCPUs
 	}
-	return n - 1
+	s.rtStatus.GOMAXPROCS = gomaxprocs
+	s.rtStatus.PinnedTasks = pinnedTasks
+}
+
+// SetNetThreadRTStatus records the pinned SDM-Link UDP ingress thread TID and core.
+func (s *DeterminismScope) SetNetThreadRTStatus(netCore, netTID int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rtStatus.NetCore = netCore
+	s.rtStatus.NetTID = netTID
 }
 
 // SetSystemIRQStatus updates IRQ affinity isolation metrics recorded at startup.
@@ -129,6 +238,13 @@ func (s *DeterminismScope) SetMemLocked(locked bool) {
 func (s *DeterminismScope) SetThreadRTStatus(st RTStatus) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	st.ProcessPinned = s.rtStatus.ProcessPinned
+	st.HousekeepingCPUs = s.rtStatus.HousekeepingCPUs
+	st.GOMAXPROCS = s.rtStatus.GOMAXPROCS
+	st.USBIRQCore = s.rtStatus.USBIRQCore
+	st.NetCore = s.rtStatus.NetCore
+	st.NetTID = s.rtStatus.NetTID
+	st.PinnedTasks = s.rtStatus.PinnedTasks
 	st.PinnedEthIRQs = s.rtStatus.PinnedEthIRQs
 	st.PinnedUSBIRQs = s.rtStatus.PinnedUSBIRQs
 	st.MemLocked = s.rtStatus.MemLocked
@@ -137,14 +253,15 @@ func (s *DeterminismScope) SetThreadRTStatus(st RTStatus) {
 	}
 	s.rtStatus = st
 	s.active = true
+	s.lastPeriodAt = time.Time{}
 }
 
-// MarkIdle clears active streaming flag while preserving RT/IRQ summary and historical peak.
+// MarkIdle clears active streaming flag while preserving permanent RT thread TID, process pinning, and peak history.
 func (s *DeterminismScope) MarkIdle() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.active = false
-	s.rtStatus.AudioTID = 0
+	s.lastPeriodAt = time.Time{}
 }
 
 // ResetStats clears latency maxima, histogram ring, and XRUN blame state.
@@ -158,6 +275,7 @@ func (s *DeterminismScope) ResetStats() {
 	s.lastJitterUs = 0
 	s.maxJitterUs = 0
 	s.maxReadWaitUs = 0
+	s.lastPeriodAt = time.Time{}
 	s.xrunBlame = "none"
 	s.xrunBlameAt = time.Time{}
 }
@@ -167,22 +285,38 @@ func (s *DeterminismScope) ResetStats() {
 //   - writeDur: time spent inside ALSA WriteFrames (ioctl/ppoll)
 //   - expectedPeriod: nominal duration of one audio period (periodFrames / sampleRate)
 func (s *DeterminismScope) RecordPeriod(readWait, writeDur, expectedPeriod time.Duration) {
+	now := time.Now()
 	writeUs := writeDur.Microseconds()
 	readUs := readWait.Microseconds()
 	expUs := expectedPeriod.Microseconds()
 
-	// Wakeup/write jitter relative to expected period timing (absolute deviation when write blocks,
-	// or raw write duration when buffer is filling).
-	jitterUs := writeUs
-	if expUs > 0 && writeUs > expUs/2 {
-		diff := writeUs - expUs
-		if diff < 0 {
-			diff = -diff
-		}
-		jitterUs = diff
-	}
-
 	s.mu.Lock()
+	prevAt := s.lastPeriodAt
+	s.lastPeriodAt = now
+
+	// Measure true DMA wakeup/delivery jitter:
+	// - Non-blocking ring write (writeUs < expUs/4): pure kernel DMA commit time (~50-200 us).
+	// - Network-paced split cycle (readUs >= expUs/4 && writeUs >= expUs/4): |(readUs + writeUs) - expUs|.
+	// - Hardware-paced blocking write (writeUs >= expUs/2): |writeUs - expUs|.
+	jitterUs := writeUs
+	if expUs > 0 {
+		switch {
+		case readUs >= expUs/4 && writeUs >= expUs/4:
+			diff := (readUs + writeUs) - expUs
+			if diff < 0 {
+				diff = -diff
+			}
+			jitterUs = diff
+		case writeUs >= expUs/2:
+			diff := writeUs - expUs
+			if diff < 0 {
+				diff = -diff
+			}
+			jitterUs = diff
+		}
+	}
+	_ = prevAt
+
 	s.active = true
 	s.samples++
 	s.lastWriteUs = writeUs

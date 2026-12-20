@@ -10,9 +10,11 @@ const (
 
 // ALSA PCM states & sync_ptr flags (include/uapi/sound/asound.h).
 const (
-	sndPCMStatePrepared = 2
-	sndPCMStateRunning  = 3
-	sndPCMStateXRun     = 4
+	sndPCMStateSetup     = 1
+	sndPCMStatePrepared  = 2
+	sndPCMStateRunning   = 3
+	sndPCMStateXRun      = 4
+	sndPCMStateSuspended = 7
 
 	sndPCMSyncPtrHWSync   = 1 << 0
 	sndPCMSyncPtrAppl     = 1 << 1
@@ -55,14 +57,16 @@ func ComputeMicroSliceFrames(rate, periodFrames int) int {
 }
 
 // BufferTargets returns (periodMs, periods) for a named buffer preset.
+// Using fine 4-10 ms hardware periods keeps DSD256/DSD512 DMA chunks inside the 32 KB Cortex-A53 L1 D-cache
+// and eliminates coarse 20 ms ALSA pointer staircase jitter while preserving full 240-500 ms ring cushion!
 func BufferTargets(preset string) (periodMs int, periods int) {
 	switch preset {
 	case BufferPresetLow:
-		return 10, 4 // ~40 ms total (4 x 10 ms)
+		return 4, 12 // ~48 ms total (12 x 4 ms)
 	case BufferPresetSafe:
-		return 25, 20 // ~500 ms total (20 x 25 ms, fits 256 KB DMA arena even at DSD512)
+		return 10, 50 // ~500 ms total (50 x 10 ms)
 	default:
-		return 20, 12 // ~240 ms total (12 x 20 ms, ~120 ms pre-start hardware cushion)
+		return 5, 48 // ~240 ms total (48 x 5 ms, ~120 ms pre-start hardware cushion, 28 KB L1-resident @ DSD512)
 	}
 }
 

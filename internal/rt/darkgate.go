@@ -274,50 +274,67 @@ func (g *DarkGate) engageLocked(cardIndex int) {
 			}
 		}
 	}
-	cpuIdleDir := filepath.Join(g.sysRoot, "devices", "system", "cpu", fmt.Sprintf("cpu%d", g.audioCore), "cpuidle")
-	if entries, err := os.ReadDir(cpuIdleDir); err == nil {
-		// Disable deep sleep states state1..stateN (leaving state0 light WFI if multiple states exist).
-		for _, e := range entries {
-			name := e.Name()
-			if !strings.HasPrefix(name, "state") || (len(entries) > 1 && name == "state0") {
-				continue
-			}
-			disPath := filepath.Join(cpuIdleDir, name, "disable")
-			if raw, err := os.ReadFile(disPath); err == nil {
-				orig := strings.TrimSpace(string(raw))
-				if orig == "0" {
-					if err := os.WriteFile(disPath, []byte("1"), 0o644); err == nil {
-						g.savedCPUIdle = append(g.savedCPUIdle, savedSysFile{path: disPath, origVal: orig})
-						g.cstateLocked = true
+	shieldCores := []int{g.audioCore}
+	if g.numCPUs >= 4 && g.numCPUs-2 >= 0 && g.numCPUs-2 != g.audioCore {
+		// Also lock C-states and evict kworkers/RPS off the dedicated USB 2.0 xHCI 125us IRQ core!
+		shieldCores = append(shieldCores, g.numCPUs-2)
+	}
+	for _, coreIdx := range shieldCores {
+		cpuIdleDir := filepath.Join(g.sysRoot, "devices", "system", "cpu", fmt.Sprintf("cpu%d", coreIdx), "cpuidle")
+		if entries, err := os.ReadDir(cpuIdleDir); err == nil {
+			// Disable deep sleep states state1..stateN (leaving state0 light WFI if multiple states exist).
+			for _, e := range entries {
+				name := e.Name()
+				if !strings.HasPrefix(name, "state") || (len(entries) > 1 && name == "state0") {
+					continue
+				}
+				disPath := filepath.Join(cpuIdleDir, name, "disable")
+				if raw, err := os.ReadFile(disPath); err == nil {
+					orig := strings.TrimSpace(string(raw))
+					if orig == "0" {
+						if err := os.WriteFile(disPath, []byte("1"), 0o644); err == nil {
+							g.savedCPUIdle = append(g.savedCPUIdle, savedSysFile{path: disPath, origVal: orig})
+							g.cstateLocked = true
+						}
 					}
 				}
 			}
 		}
 	}
 
-	// 5. H10: Tickless-Grade Core Shield — evict AudioCore from RPS softirqs, unbound kworkers, and 1 Hz vmstat IPIs.
+	// 5. H10: Tickless-Grade Core Shield — evict AudioCore (and USBIRQCore on 4+ core SBCs) from RPS softirqs, unbound kworkers, and 1 Hz vmstat IPIs.
 	if g.numCPUs >= 2 && g.audioCore > 0 && g.audioCore < 63 {
-		audioBit := uint64(1) << uint(g.audioCore)
+		shieldBits := uint64(0)
+		for _, c := range shieldCores {
+			if c > 0 && c < 63 {
+				shieldBits |= uint64(1) << uint(c)
+			}
+		}
 		allMask := (uint64(1) << uint(g.numCPUs)) - 1
-		houseMask := allMask &^ audioBit
+		houseMask := allMask &^ shieldBits
+		if houseMask == 0 {
+			houseMask = 0x1
+		}
 		houseHex := fmt.Sprintf("%x", houseMask)
 
-		// 5a. Unbound kernel workqueues -> housekeeping cores only (e.g. "7" on 4-core NanoPi).
+		// 5a. Unbound kernel workqueues -> housekeeping cores only (e.g. "3" = CPU 0-1 on 4-core NanoPi).
 		wqPath := filepath.Join(g.sysRoot, "devices", "virtual", "workqueue", "cpumask")
 		if raw, err := os.ReadFile(wqPath); err == nil {
 			orig := strings.TrimSpace(string(raw))
-			if maskVal, pErr := strconv.ParseUint(orig, 16, 64); pErr == nil && (maskVal&audioBit) != 0 {
-				nextHex := fmt.Sprintf("%x", maskVal&^audioBit)
-				if nextHex != "0" {
-					if err := os.WriteFile(wqPath, []byte(nextHex), 0o644); err == nil {
-						g.savedShieldFiles = append(g.savedShieldFiles, savedSysFile{path: wqPath, origVal: orig})
-						g.coreShielded = true
-					}
+			if maskVal, pErr := strconv.ParseUint(orig, 16, 64); pErr == nil && (maskVal&shieldBits) != 0 {
+				cleared := maskVal &^ shieldBits
+				nextHex := houseHex
+				if cleared != 0 {
+					nextHex = fmt.Sprintf("%x", cleared)
+				}
+				if err := os.WriteFile(wqPath, []byte(nextHex), 0o644); err == nil {
+					g.savedShieldFiles = append(g.savedShieldFiles, savedSysFile{path: wqPath, origVal: orig})
+					g.coreShielded = true
 				}
 			}
 		}
 
-		// 5b. Network Receive Packet Steering (RPS) -> clear AudioCore bit from /sys/class/net/*/queues/rx-*/rps_cpus.
+		// 5b. Network Receive Packet Steering (RPS) -> clear shielded RT cores from /sys/class/net/*/queues/rx-*/rps_cpus.
 		netDir := filepath.Join(g.sysRoot, "class", "net")
 		if nics, err := os.ReadDir(netDir); err == nil {
 			for _, nic := range nics {
@@ -340,10 +357,10 @@ func (g *DarkGate) engageLocked(cardIndex int) {
 					}
 					orig := strings.TrimSpace(string(raw))
 					maskVal, pErr := strconv.ParseUint(strings.ReplaceAll(orig, ",", ""), 16, 64)
-					if pErr != nil || maskVal == 0 || (maskVal&audioBit) == 0 {
+					if pErr != nil || maskVal == 0 || (maskVal&shieldBits) == 0 {
 						continue
 					}
-					cleared := maskVal &^ audioBit
+					cleared := maskVal &^ shieldBits
 					nextHex := houseHex
 					if cleared != 0 {
 						nextHex = fmt.Sprintf("%x", cleared)

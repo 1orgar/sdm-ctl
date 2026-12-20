@@ -104,6 +104,11 @@ type Service struct {
 
 	hwStreaming atomic.Bool
 
+	fillCacheMu  sync.Mutex
+	lastFillAt   time.Time
+	lastFillVal  uint16
+	lastFillXrun bool
+
 	upnpStatusFn      func() string
 	airplayStatusFn   func() string
 	airplayMetaFn     func() airplay.SessionMetadata
@@ -604,8 +609,12 @@ func (s *Service) releaseOtherSources(incoming string) {
 			s.sdmLinkDisconnFn()
 		}
 	}
-	if s.player.Status().Source != "" && s.player.Status().Source != incoming {
-		s.player.Stop()
+	if curSrc := s.player.Status().Source; curSrc != "" && curSrc != incoming {
+		if curSrc == SourceTestbench {
+			s.player.Stop()
+		} else {
+			s.player.StopKeepWarm()
+		}
 	}
 }
 
@@ -657,11 +666,9 @@ func (s *Service) StartAirPlayPCM(ctx context.Context, codec string, pcmReader i
 	return s.player.PlayRawPCMStream(opts, SourceAirPlay, inLabel, pcmReader, 2, 44100, 16)
 }
 
-// StopAirPlayPCM stops ALSA playback if it belongs to AirPlay.
+// StopAirPlayPCM stops ALSA playback if it belongs to AirPlay while preserving warm Clock-Hold.
 func (s *Service) StopAirPlayPCM() {
-	if s.player.Status().Source == SourceAirPlay {
-		s.player.Stop()
-	}
+	s.player.StopSourceKeepWarm(SourceAirPlay)
 }
 
 // FlushAirPlayALSA drops ALSA buffer immediately on RTSP FLUSH/PAUSE.
@@ -735,11 +742,9 @@ func (s *Service) StartSlimProtoRawPCM(title string, r io.Reader, channels, samp
 	return s.player.PlayRawFrameStream(opts, SourceSlimProto, title, inLabel, r, reqFmt, channels, sampleRate, false, onEnd)
 }
 
-// StopSlimProto stops playback if currently owned by SlimProto.
+// StopSlimProto stops playback if currently owned by SlimProto while preserving warm Clock-Hold.
 func (s *Service) StopSlimProto() {
-	if s.player.Status().Source == SourceSlimProto {
-		s.player.Stop()
-	}
+	s.player.StopSourceKeepWarm(SourceSlimProto)
 }
 
 // PauseSlimProto pauses/resumes SlimProto playback.
@@ -789,8 +794,17 @@ func (s *Service) StopSDMLinkStream() {
 	s.player.StopSourceKeepWarm(SourceSDMLink)
 }
 
-// SDMLinkBufferFillPermille reports current ALSA buffer fullness (0..1000) and XRUN status for symmetric sender pacing.
+// SDMLinkBufferFillPermille reports current ALSA buffer fullness (0..1000) and XRUN status for symmetric sender pacing,
+// throttling /proc/asound reads to <= 40 Hz (25 ms) so high-rate TCP/UDP streams allocate zero /proc garbage!
 func (s *Service) SDMLinkBufferFillPermille() (uint16, bool) {
+	s.fillCacheMu.Lock()
+	if !s.lastFillAt.IsZero() && time.Since(s.lastFillAt) < 25*time.Millisecond {
+		val, xrun := s.lastFillVal, s.lastFillXrun
+		s.fillCacheMu.Unlock()
+		return val, xrun
+	}
+	s.fillCacheMu.Unlock()
+
 	s.mu.RLock()
 	dac := s.dac
 	s.mu.RUnlock()
@@ -802,7 +816,14 @@ func (s *Service) SDMLinkBufferFillPermille() (uint16, bool) {
 	if fill > 1000 {
 		fill = 1000
 	}
-	return fill, tel.State == "XRUN"
+	xrun := tel.State == "XRUN"
+
+	s.fillCacheMu.Lock()
+	s.lastFillAt = time.Now()
+	s.lastFillVal = fill
+	s.lastFillXrun = xrun
+	s.fillCacheMu.Unlock()
+	return fill, xrun
 }
 
 // VerifySDMLinkStreamCRC implements sdmlink.StreamCRCVerifier, comparing the remote sender's
@@ -1076,10 +1097,16 @@ func (s *Service) Play(ctx context.Context, meta upnp.StreamMetadata) error {
 	return s.PlayLoaded(ctx)
 }
 
-// Stop stops all active playback across UPnP, SlimProto, AirPlay, SDM-Link, and Testbench.
+// Stop stops all active playback across UPnP, SlimProto, AirPlay, SDM-Link, and Testbench,
+// preserving warm DAC Clock-Hold on audio streams so UPnP SOAP Stop -> Play track changes keep DAC PLL locked.
 func (s *Service) Stop() error {
+	isBench := s.player.Status().Source == SourceTestbench
 	s.releaseOtherSources("")
-	s.player.Stop()
+	if isBench {
+		s.player.Stop()
+	} else {
+		s.player.StopKeepWarm()
+	}
 	return nil
 }
 

@@ -120,11 +120,11 @@ func TestDarkGateEngageAndRestore(t *testing.T) {
 	if got := readTrimFile(filepath.Join(s1Dir, "disable")); got != "1" {
 		t.Fatalf("expected cpuidle state1 disable=1, got %q", got)
 	}
-	if got := readTrimFile(filepath.Join(wqDir, "cpumask")); got != "7" {
-		t.Fatalf("expected workqueue cpumask=7 (evicted cpu3), got %q", got)
+	if got := readTrimFile(filepath.Join(wqDir, "cpumask")); got != "3" {
+		t.Fatalf("expected workqueue cpumask=3 (evicted cpu2+cpu3), got %q", got)
 	}
-	if got := readTrimFile(filepath.Join(rpsDir, "rps_cpus")); got != "7" {
-		t.Fatalf("expected rps_cpus=7 (evicted cpu3), got %q", got)
+	if got := readTrimFile(filepath.Join(rpsDir, "rps_cpus")); got != "3" {
+		t.Fatalf("expected rps_cpus=3 (evicted cpu2+cpu3), got %q", got)
 	}
 	if got := readTrimFile(statIntFile); got != "120" {
 		t.Fatalf("expected vm.stat_interval=120, got %q", got)
@@ -182,22 +182,26 @@ func TestGCFreezeControllerHeadlessAndUIUnfreeze(t *testing.T) {
 		t.Fatalf("expected GC frozen during headless stream, got %+v", st)
 	}
 
-	// Connecting a Web UI SSE subscriber -> must temporarily unfreeze GC.
+	// Connecting a Web UI SSE subscriber -> must KEEP GC frozen (96 MiB ceiling guards RAM without mid-track GC!).
 	gc.Update(true, 1)
-	if gc.Status().Frozen {
-		t.Fatalf("expected GC unfrozen when UI subscriber connects")
-	}
-
-	// Closing Web UI while stream continues -> freezes again.
-	gc.Update(true, 0)
 	if !gc.Status().Frozen {
-		t.Fatalf("expected GC re-frozen when UI subscriber disconnects")
+		t.Fatalf("expected GC to stay frozen when UI subscriber connects during active stream")
 	}
 
 	// Stopping stream -> unfreezes cleanly.
 	gc.Update(false, 0)
 	if gc.Status().Frozen {
 		t.Fatalf("expected GC unfrozen when stream stops")
+	}
+}
+
+func TestComputeCoreLayoutPartitions4CoreSBC(t *testing.T) {
+	l := ComputeCoreLayout(4)
+	if l.HousekeepingCPUs != "0-1" || l.HousekeepingMask != 0x3 || l.HousekeepingCount != 2 {
+		t.Fatalf("unexpected 4-core housekeeping layout: %+v", l)
+	}
+	if l.EthIRQCore != 0 || l.NetThreadCore != 1 || l.USBIRQCore != 2 || l.AudioCore != 3 {
+		t.Fatalf("unexpected 4-core IRQ/RT core assignment: %+v", l)
 	}
 }
 

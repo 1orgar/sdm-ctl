@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -75,6 +76,15 @@ func (p *openALSAPipe) closeEOF() {
 	}
 }
 
+func (p *openALSAPipe) closeEOFAndWait(ctx context.Context, maxWait time.Duration, abortIf func() bool) {
+	if p.rp != nil {
+		rp := p.rp
+		p.rp = nil
+		rp.CloseEOF()
+		rp.WaitDrained(ctx, maxWait, abortIf)
+	}
+}
+
 func (p *openALSAPipe) closeAbort() {
 	if p.rp != nil {
 		p.rp.CloseAbort()
@@ -98,11 +108,16 @@ type Server struct {
 	udpPort    int
 	nextSessID uint16
 	activeConn net.Conn
+	activePipe *sdmRingPipe
 	udpSess    atomic.Pointer[activeUDPSession]
+	netCore    atomic.Int32
+	netTID     atomic.Int32
+	netPinned  chan struct{}
 	info       SessionInfo
 
-	// Pre-pinned streaming arenas (H6: 0 heap allocations across segments / In-Band SDMR).
+	// Pre-pinned streaming arenas (H6: 0 heap allocations across segments / In-Band SDMR / reconnects).
 	reusableRing    *udpReorderRing
+	reusablePipe    *sdmRingPipe
 	tcpPayloadArena [131072]byte
 }
 
@@ -115,8 +130,19 @@ func NewServer(listenAddr string, backend Backend, logger *slog.Logger) *Server 
 		listenAddr:   listenAddr,
 		backend:      backend,
 		logger:       logger,
+		netPinned:    make(chan struct{}),
 		reusableRing: newUDPReorderRing(false, DefaultUDPPayload),
+		reusablePipe: newSDMRingPipe(sdmPipeRingBytes),
 	}
+}
+
+// NetRTInfo waits briefly for the UDP ingress thread to lock its core/TID and returns (netCore, netTID).
+func (s *Server) NetRTInfo() (int, int) {
+	select {
+	case <-s.netPinned:
+	case <-time.After(100 * time.Millisecond):
+	}
+	return int(s.netCore.Load()), int(s.netTID.Load())
 }
 
 // Port returns the actual TCP control port the SDM-Link server is listening on.
@@ -174,10 +200,15 @@ func (s *Server) DisconnectActiveSession() {
 	s.udpSess.Store(nil)
 	s.mu.Lock()
 	c := s.activeConn
+	rp := s.activePipe
 	s.activeConn = nil
+	s.activePipe = nil
 	s.info = SessionInfo{}
 	s.mu.Unlock()
 
+	if rp != nil {
+		rp.CloseAbort()
+	}
 	if c != nil {
 		_ = c.Close()
 	}
@@ -260,29 +291,26 @@ func (s *Server) Start(ctx context.Context) error {
 	return nil
 }
 
-// udpReceiveLoop drains up to 16 datagrams per syscall (via SYS_RECVMMSG on Linux) into the active session's reorder ring.
+// udpReceiveLoop drains up to 16 datagrams per syscall (via SYS_RECVMMSG on Linux) into the active session's reorder ring,
+// running on a dedicated permanent runtime.LockOSThread()-pinned Network RT thread (SCHED_FIFO 72 on CPU 1).
 func (s *Server) udpReceiveLoop(ctx context.Context, udpConn *net.UDPConn) {
-	batchReader := newUDPBatchReader(udpConn)
+	runtime.LockOSThread()
+	layout := rt.ComputeCoreLayout(runtime.NumCPU())
+	st := rt.PinDedicatedRTThread(layout.NetThreadCore, 72, -12, "sdmlink-udp", s.logger)
+	s.netCore.Store(int32(layout.NetThreadCore))
+	s.netTID.Store(int32(st.AudioTID))
+	select {
+	case <-s.netPinned:
+	default:
+		close(s.netPinned)
+	}
+
+	batchReader := newUDPBatchReader(udpConn, s.ingestUDPPacket)
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		err := batchReader.ReadBatch(500*time.Millisecond, func(pkt []byte) {
-			us := s.udpSess.Load()
-			if us == nil {
-				return
-			}
-			hdr, payload, parseErr := ParseUDPPacket(pkt)
-			if parseErr != nil || hdr.SessionID != us.id {
-				return
-			}
-			if us.checkCRC && len(payload) > 0 && crc32.ChecksumIEEE(payload) != hdr.CRC32 {
-				us.crcErrs.Add(1)
-				return
-			}
-			us.packets.Add(1)
-			us.ring.Push(hdr.Seq, hdr.Flags, payload)
-		})
+		err := batchReader.ReadBatch(500 * time.Millisecond)
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
@@ -292,6 +320,30 @@ func (s *Server) udpReceiveLoop(ctx context.Context, udpConn *net.UDPConn) {
 			}
 		}
 	}
+}
+
+func (s *Server) ingestUDPPacket(pkt []byte) {
+	us := s.udpSess.Load()
+	if us == nil {
+		return
+	}
+	hdr, payload, parseErr := ParseUDPPacket(pkt)
+	if parseErr != nil || hdr.SessionID != us.id {
+		return
+	}
+	if us.checkCRC && len(payload) > 0 && crc32.ChecksumIEEE(payload) != hdr.CRC32 {
+		us.crcErrs.Add(1)
+		return
+	}
+	us.packets.Add(1)
+	us.ring.Push(hdr.Seq, hdr.Flags, payload)
+}
+
+func (s *Server) isCurrentConn(conn net.Conn) bool {
+	s.mu.Lock()
+	same := s.activeConn == conn
+	s.mu.Unlock()
+	return same
 }
 
 func (s *Server) allocSessionID() uint16 {
@@ -352,13 +404,18 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	s.udpSess.Store(nil)
 	s.mu.Lock()
 	oldConn := s.activeConn
+	oldPipe := s.activePipe
 	s.activeConn = conn
+	s.activePipe = nil
 	udpPort := s.udpPort
 	s.info = SessionInfo{
 		Active: true,
 		Client: conn.RemoteAddr().String(),
 	}
 	s.mu.Unlock()
+	if oldPipe != nil && oldConn != conn {
+		oldPipe.CloseAbort()
+	}
 	if oldConn != nil && oldConn != conn {
 		_ = oldConn.Close()
 	}
@@ -370,6 +427,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		wasCurrent := s.activeConn == conn
 		if wasCurrent {
 			s.activeConn = nil
+			s.activePipe = nil
 			s.info = SessionInfo{}
 		}
 		s.mu.Unlock()
@@ -429,10 +487,24 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			pipe.isDSD == isDSD {
 			gaplessReused = true
 		} else {
-			pipe.closeEOF()
-			rp := newSDMRingPipe(sdmPipeRingBytes)
-			if err := s.backend.StartSDMLinkStream(title, inputPath, rp, alsaFmt, int(curHdr.Channels), int(curHdr.SampleRate), isDSD); err != nil {
+			pipe.closeEOFAndWait(ctx, 1200*time.Millisecond, func() bool { return !s.isCurrentConn(conn) })
+			var rp *sdmRingPipe
+			isReusable := false
+			if s.reusablePipe != nil && s.reusablePipe.TryClaimReusable() {
+				rp = s.reusablePipe
+				isReusable = true
+			} else {
+				rp = newSDMRingPipe(sdmPipeRingBytes)
+			}
+			var reader io.Reader = rp
+			if isReusable {
+				reader = &reusablePipeReader{rp: rp}
+			}
+			if err := s.backend.StartSDMLinkStream(title, inputPath, reader, alsaFmt, int(curHdr.Channels), int(curHdr.SampleRate), isDSD); err != nil {
 				rp.CloseAbort()
+				if isReusable {
+					rp.ReleaseReusable()
+				}
 				s.logger.Error("SDM-Link start ALSA failed", "err", err)
 				_ = WriteAck(conn, AckPacket{StatusFlags: AckRejected})
 				return
@@ -448,6 +520,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 
 		s.mu.Lock()
 		if s.activeConn == conn {
+			s.activePipe = pipe.rp
 			s.info.Transport = transportMode
 			s.info.ClockHold = false
 			s.info.StreamName = curHdr.StreamName
@@ -716,6 +789,14 @@ func (s *Server) serveUDPIsoSegment(
 	holdDurMs := hdr.EffectiveClockHoldMs()
 	silenceChunk := makeSilenceChunk(frameBytes, int(hdr.SampleRate), isDSD)
 
+	unblockPipeOnCtrlDrop := func() {
+		if ctx.Err() != nil || !s.isCurrentConn(conn) {
+			pw.CloseAbort()
+		} else {
+			pw.CloseEOF()
+		}
+	}
+
 	// TCP control watcher handles SDMV (E2E CRC32), SDMH (Clock-Hold), SDMR (In-Band Reconfig), and EOS!
 	go func() {
 		for {
@@ -723,6 +804,7 @@ func (s *Server) serveUDPIsoSegment(
 			if err != nil {
 				time.Sleep(15 * time.Millisecond)
 				ring.MarkEOS()
+				unblockPipeOnCtrlDrop()
 				cancel()
 				return
 			}
@@ -735,6 +817,7 @@ func (s *Server) serveUDPIsoSegment(
 				var crcRaw [4]byte
 				if _, rErr := io.ReadFull(br, crcRaw[:]); rErr != nil {
 					ring.MarkEOS()
+					unblockPipeOnCtrlDrop()
 					cancel()
 					return
 				}
@@ -773,6 +856,7 @@ func (s *Server) serveUDPIsoSegment(
 				nextHdr, readErr := ReadSessionHeader(br)
 				if readErr != nil {
 					ring.MarkEOS()
+					unblockPipeOnCtrlDrop()
 					cancel()
 					return
 				}
@@ -811,14 +895,15 @@ func (s *Server) serveUDPIsoSegment(
 		segBytes uint64
 	)
 
+	var smoothedFill float64 = -1
 	effectiveFillPermille := func() (uint16, bool) {
 		fill, xrun := s.backend.SDMLinkBufferFillPermille()
 		// Account smoothly for bytes queued in the 4 MiB decoupled pipe:
-		// - During PREPARED pre-start (fill == 0), map pipe occupancy onto 0..500‰ of a nominal 280 ms ALSA buffer.
+		// - During PREPARED pre-start (fill == 0), map pipe occupancy onto 0..500‰ of a nominal 240 ms ALSA buffer.
 		// - During RUNNING burst absorption (fill > 0), map pipe occupancy smoothly onto the remaining (fill..1000‰) headroom.
 		if pipeBytes := pw.BufferedBytes(); pipeBytes > 0 && frameBytes > 0 && hdr.SampleRate > 0 {
 			if fill == 0 {
-				nomBufBytes := (int(hdr.SampleRate) * frameBytes * 280) / 1000
+				nomBufBytes := (int(hdr.SampleRate) * frameBytes * 240) / 1000
 				if nomBufBytes > 0 {
 					pre := (pipeBytes * 1000) / nomBufBytes
 					if pre > 500 {
@@ -835,7 +920,17 @@ func (s *Server) serveUDPIsoSegment(
 				fill = uint16(int(fill) + extra)
 			}
 		}
-		return fill, xrun
+		// EMA low-pass filter (alpha = 0.30) removes discrete ALSA period pointer steps so sender PI-PLL never hunts!
+		if smoothedFill < 0 || xrun {
+			smoothedFill = float64(fill)
+		} else {
+			smoothedFill += 0.30 * (float64(fill) - smoothedFill)
+		}
+		out := uint16(smoothedFill + 0.5)
+		if out > 1000 {
+			out = 1000
+		}
+		return out, xrun
 	}
 
 	for {

@@ -97,23 +97,97 @@ func (p *Player) SetPlaybackStateHook(fn func(active bool, cardIndex int)) {
 	})
 }
 
+const hardwareGateIdleDebounce = 1500 * time.Millisecond
+
 func (p *Player) runHardwareGateNotifier(ch <-chan struct{}) {
-	for range ch {
+	var (
+		idleTimer   *time.Timer
+		idleTimerCh <-chan time.Time
+	)
+	stopIdleTimer := func() {
+		if idleTimer != nil {
+			if !idleTimer.Stop() {
+				select {
+				case <-idleTimer.C:
+				default:
+				}
+			}
+			idleTimerCh = nil
+		}
+	}
+
+	for {
+		select {
+		case <-ch:
+		case <-idleTimerCh:
+			idleTimerCh = nil
+			p.gateMu.Lock()
+			want := p.hwStreamActive || p.hwWarmActive
+			if !want && p.hwLastNotified {
+				p.hwLastNotified = false
+				p.gateForceIdle = false
+				fn := p.onPlaybackState
+				card := p.hwCardIndex
+				p.gateMu.Unlock()
+				if fn != nil {
+					fn(false, card)
+				}
+				continue
+			}
+			p.gateMu.Unlock()
+			continue
+		}
+
 		for {
 			p.gateMu.Lock()
 			want := p.hwStreamActive || p.hwWarmActive
-			if want == p.hwLastNotified {
+			forceIdle := p.gateForceIdle
+			if want {
+				p.gateForceIdle = false
+				stopIdleTimer()
+				if p.hwLastNotified {
+					p.gateMu.Unlock()
+					break
+				}
+				p.hwLastNotified = true
+				fn := p.onPlaybackState
+				card := p.hwCardIndex
+				p.gateMu.Unlock()
+				if fn != nil {
+					fn(true, card)
+				}
+				continue
+			}
+
+			if !p.hwLastNotified {
+				p.gateForceIdle = false
+				stopIdleTimer()
 				p.gateMu.Unlock()
 				break
 			}
-			p.hwLastNotified = want
-			fn := p.onPlaybackState
-			card := p.hwCardIndex
-			p.gateMu.Unlock()
-
-			if fn != nil {
-				fn(want, card)
+			if forceIdle {
+				p.hwLastNotified = false
+				p.gateForceIdle = false
+				stopIdleTimer()
+				fn := p.onPlaybackState
+				card := p.hwCardIndex
+				p.gateMu.Unlock()
+				if fn != nil {
+					fn(false, card)
+				}
+				continue
 			}
+			// Keep DarkGate & USB runtime PM steady across inter-track and UAC2 Altset transitions.
+			if idleTimerCh == nil {
+				if idleTimer == nil {
+					idleTimer = time.NewTimer(hardwareGateIdleDebounce)
+				} else {
+					idleTimer.Reset(hardwareGateIdleDebounce)
+				}
+				idleTimerCh = idleTimer.C
+			}
+			p.gateMu.Unlock()
+			break
 		}
 	}
 }
@@ -121,6 +195,9 @@ func (p *Player) runHardwareGateNotifier(ch <-chan struct{}) {
 func (p *Player) setStreamHardwareActive(active bool, cardIndex int) {
 	p.gateMu.Lock()
 	p.hwStreamActive = active
+	if active {
+		p.gateForceIdle = false
+	}
 	if cardIndex >= 0 {
 		p.hwCardIndex = cardIndex
 	}
@@ -137,9 +214,27 @@ func (p *Player) setStreamHardwareActive(active bool, cardIndex int) {
 func (p *Player) setWarmHardwareActive(active bool, cardIndex int) {
 	p.gateMu.Lock()
 	p.hwWarmActive = active
+	if active {
+		p.gateForceIdle = false
+	}
 	if cardIndex >= 0 {
 		p.hwCardIndex = cardIndex
 	}
+	ch := p.gateWakeCh
+	p.gateMu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (p *Player) flushHardwareGateIdle() {
+	p.gateMu.Lock()
+	p.hwStreamActive = false
+	p.hwWarmActive = false
+	p.gateForceIdle = true
 	ch := p.gateWakeCh
 	p.gateMu.Unlock()
 	if ch != nil {
@@ -180,8 +275,24 @@ func (p *Player) warmClockHoldStatus() (active bool, remMs int, fmtName string, 
 	return true, int(rem), FormatName(w.format), w.rate
 }
 
+func (p *Player) closeIncompatibleSink(sink AudioSink, outMode string, channels, alsaRate int) {
+	if sink == nil {
+		return
+	}
+	if p.AltsetGuard() {
+		p.writeAltsetGuardSilence(sink, outMode, channels, alsaRate, 25)
+	}
+	_ = sink.Drain()
+	_ = sink.Close()
+	p.warmMu.Lock()
+	p.lastHWOutMode = outMode
+	p.lastHWRate = alsaRate
+	p.lastHWCloseAt = time.Now()
+	p.warmMu.Unlock()
+}
+
 // acquireOrOpenSink claims an already-open warm Clock-Hold ALSA sink in 0 ms when hardware parameters match,
-// or closes any incompatible warm sink and opens ALSA fresh.
+// or smoothly drains/closes any incompatible warm sink and opens ALSA with zero-DC AltsetGuard protection.
 func (p *Player) acquireOrOpenSink(
 	opts PlayOptions,
 	candidates []uint32,
@@ -225,14 +336,9 @@ func (p *Player) acquireOrOpenSink(
 			return w.sink, true, nil
 		}
 
-		if p.AltsetGuard() && (w.outMode == "native" || w.outMode == "dop") {
-			p.writeAltsetGuardSilence(w.sink, w.outMode, w.channels, w.rate, 15)
-		}
-		_ = w.sink.Drain()
-		_ = w.sink.Close()
-		p.warmMu.Lock()
-		p.lastHWCloseAt = time.Now()
-		p.warmMu.Unlock()
+		// Keep hardware gate engaged across the close -> settle -> reopen sequence.
+		p.setStreamHardwareActive(true, opts.CardIndex)
+		p.closeIncompatibleSink(w.sink, w.outMode, w.channels, w.rate)
 		p.setWarmHardwareActive(false, w.cardIndex)
 	}
 
@@ -243,9 +349,15 @@ func (p *Player) acquireOrOpenSink(
 	prevClose := p.lastHWCloseAt
 	p.warmMu.Unlock()
 
-	isAltsetSwitch := (prevMode != "" && prevMode != outMode) || (outMode != "pcm" && prevRate != alsaRate)
+	isModeSwitch := prevMode != "" && prevMode != outMode
+	isRateSwitch := prevRate > 0 && prevRate != alsaRate
+	isAltsetSwitch := isModeSwitch || isRateSwitch
 	if guardOn && isAltsetSwitch && !prevClose.IsZero() {
-		if wait := 25*time.Millisecond - time.Since(prevClose); wait > 0 {
+		settle := 55 * time.Millisecond
+		if prevMode == "pcm" && outMode == "pcm" {
+			settle = 30 * time.Millisecond
+		}
+		if wait := settle - time.Since(prevClose); wait > 0 {
 			time.Sleep(wait)
 		}
 	}
@@ -267,23 +379,24 @@ func (p *Player) acquireOrOpenSink(
 			p.warmMu.Lock()
 			p.lastHWOutMode = outMode
 			p.lastHWRate = alsaRate
-			if guardOn && isAltsetSwitch {
+			if guardOn && (isAltsetSwitch || outMode != "pcm") {
 				p.altsetGuardCount++
 			}
 			p.warmMu.Unlock()
 
 			p.setStreamHardwareActive(true, opts.CardIndex)
-			if guardOn && isAltsetSwitch {
-				p.writeAltsetGuardSilence(newSink, outMode, channels, alsaRate, 15)
+			if guardOn && (isAltsetSwitch || outMode != "pcm") {
+				p.writeAltsetGuardSilence(newSink, outMode, channels, alsaRate, 25)
 			}
 			return newSink, false, nil
 		}
 	}
+	p.setStreamHardwareActive(false, opts.CardIndex)
 	return nil, false, openErr
 }
 
 // releaseOrParkSink parks sink in the zero-DC Clock-Hold keeper when allowHold is true and ClockHoldDuration > 0,
-// or closes sink immediately otherwise.
+// or closes sink cleanly otherwise.
 func (p *Player) releaseOrParkSink(
 	sink AudioSink,
 	opts PlayOptions,
@@ -300,15 +413,21 @@ func (p *Player) releaseOrParkSink(
 	holdDur := p.ClockHoldDuration()
 	if !allowHold || holdDur <= 0 {
 		if dropOnClose {
+			if p.AltsetGuard() && (outMode == "native" || outMode == "dop") {
+				// Even on hard stop of DSD, flush a tiny 10ms 0x69 zero-DC guard if hardware is still alive.
+				p.writeAltsetGuardSilence(sink, outMode, channels, alsaRate, 10)
+			}
 			_ = sink.Drop()
 		} else {
-			if p.AltsetGuard() && (outMode == "native" || outMode == "dop") {
-				p.writeAltsetGuardSilence(sink, outMode, channels, alsaRate, 15)
+			if p.AltsetGuard() {
+				p.writeAltsetGuardSilence(sink, outMode, channels, alsaRate, 25)
 			}
 			_ = sink.Drain()
 		}
 		_ = sink.Close()
 		p.warmMu.Lock()
+		p.lastHWOutMode = outMode
+		p.lastHWRate = alsaRate
 		p.lastHWCloseAt = time.Now()
 		p.warmMu.Unlock()
 		p.setStreamHardwareActive(false, opts.CardIndex)
@@ -341,7 +460,9 @@ func (p *Player) releaseOrParkSink(
 	p.setWarmHardwareActive(true, opts.CardIndex)
 	p.setStreamHardwareActive(false, opts.CardIndex)
 
-	go p.runWarmClockHoldLoop(holdCtx, w)
+	p.dispatchWarmHoldJob(func() {
+		p.runWarmClockHoldLoop(holdCtx, w)
+	})
 }
 
 func (p *Player) runWarmClockHoldLoop(ctx context.Context, w *warmALSASink) {
@@ -351,10 +472,11 @@ func (p *Player) runWarmClockHoldLoop(ctx context.Context, w *warmALSASink) {
 	if frameBytes <= 0 {
 		frameBytes = 8
 	}
-	// ~10 ms silence quantum, strictly even number of frames so DoP 0x05/0xFA alternating marker parity never shifts!
-	frames := w.rate / 100
-	if frames < 128 {
-		frames = 128
+	// ~20 ms silence quantum (122.8 KB @ 768 kHz DSD512 48x), strictly even number of frames
+	// so DoP 0x05/0xFA alternating marker parity never shifts!
+	frames := w.rate / 50
+	if frames < 256 {
+		frames = 256
 	}
 	maxFrames := len(p.holdArena) / frameBytes
 	if maxFrames < 2 {
@@ -370,15 +492,15 @@ func (p *Player) runWarmClockHoldLoop(ctx context.Context, w *warmALSASink) {
 	buf := p.holdArena[:nBytes]
 	fillClicklessSilence(buf, w.outMode, w.channels, frames, frameBytes)
 
-	nomDur := 10 * time.Millisecond
+	nomDur := 20 * time.Millisecond
 	if w.rate > 0 {
 		if d := time.Duration(int64(frames) * int64(time.Second) / int64(w.rate)); d > time.Millisecond {
 			nomDur = d
 		}
 	}
 
-	// Keep a crisp ~25-30ms silence cushion rather than stuffing a 500ms ALSA buffer full of silence,
-	// so the next track starts with <30ms latency upon claiming the warm sink!
+	// Maintain a crisp ~40ms zero-DC silence cushion (2 x 20ms chunks) so DSD512 768kHz never underruns
+	// during Clock-Hold while keeping next-track handoff latency <40ms!
 	chunksWritten := 0
 	for {
 		if ctx.Err() != nil {
@@ -393,7 +515,7 @@ func (p *Player) runWarmClockHoldLoop(ctx context.Context, w *warmALSASink) {
 		}
 		chunksWritten++
 		elapsed := time.Since(t0)
-		if chunksWritten >= 3 && elapsed < nomDur {
+		if chunksWritten >= 2 && elapsed < nomDur {
 			wait := nomDur - elapsed
 			timer := time.NewTimer(wait)
 			select {
@@ -414,8 +536,16 @@ func (p *Player) runWarmClockHoldLoop(ctx context.Context, w *warmALSASink) {
 	p.warmMu.Unlock()
 
 	if stillOwned {
+		if p.AltsetGuard() {
+			p.writeAltsetGuardSilence(w.sink, w.outMode, w.channels, w.rate, 20)
+		}
 		_ = w.sink.Drain()
 		_ = w.sink.Close()
+		p.warmMu.Lock()
+		p.lastHWOutMode = w.outMode
+		p.lastHWRate = w.rate
+		p.lastHWCloseAt = time.Now()
+		p.warmMu.Unlock()
 		p.setWarmHardwareActive(false, w.cardIndex)
 	}
 }

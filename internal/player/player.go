@@ -81,6 +81,11 @@ type Player struct {
 	cancel       context.CancelFunc
 	done         chan struct{}
 	activeSink   AudioSink
+	activeURI    string
+	activeOpts   PlayOptions
+	activeCloser io.Closer
+	keepWarmNext bool
+	sinkBroken   bool
 	seekCh       chan float64
 	pauseCond    *sync.Cond
 	paused       bool
@@ -103,12 +108,19 @@ type Player struct {
 	hwStreamActive  bool
 	hwWarmActive    bool
 	hwLastNotified  bool
+	gateForceIdle   bool
 	hwCardIndex     int
+
+	// Permanent dedicated RT OS threads (locked once via runtime.LockOSThread and NEVER unlocked into Go's pool).
+	rtWorkerOnce   sync.Once
+	rtExecCh       chan func()
+	warmWorkerOnce sync.Once
+	warmExecCh     chan func()
 
 	// Pre-pinned zero-allocation DMA transfer arenas (H6: 0 heap allocs during playback).
 	dmaArenaIn  [262144]byte
 	dmaArenaOut [262144]byte
-	holdArena   [65536]byte
+	holdArena   [262144]byte
 }
 
 // New constructs a built-in direct ALSA Player.
@@ -194,18 +206,51 @@ func (p *Player) SetScope(sc *rt.DeterminismScope) {
 	p.scope = sc
 }
 
-func (p *Player) pinAudioThread() func() {
-	runtime.LockOSThread()
-	st := rt.ApplyAudioThreadRT(p.logger)
-	if p.scope != nil {
-		p.scope.SetThreadRTStatus(st)
-	}
-	return func() {
-		if p.scope != nil {
-			p.scope.MarkIdle()
-		}
-		runtime.UnlockOSThread()
-	}
+func (p *Player) dispatchAudioJob(fn func()) {
+	p.rtWorkerOnce.Do(func() {
+		p.rtExecCh = make(chan func(), 4)
+		ready := make(chan struct{})
+		go func() {
+			// Permanently lock this OS thread to AudioCore @ SCHED_FIFO 85 for the lifetime of the process.
+			// Never calling runtime.UnlockOSThread() guarantees Go's runtime worker pool is NEVER polluted!
+			runtime.LockOSThread()
+			st := rt.ApplyAudioThreadRT(p.logger)
+			if p.scope != nil {
+				p.scope.SetThreadRTStatus(st)
+				p.scope.MarkIdle()
+			}
+			close(ready)
+			for job := range p.rtExecCh {
+				if p.scope != nil {
+					p.scope.SetThreadRTStatus(st)
+				}
+				job()
+				if p.scope != nil {
+					p.scope.MarkIdle()
+				}
+			}
+		}()
+		<-ready
+	})
+	p.rtExecCh <- fn
+}
+
+func (p *Player) dispatchWarmHoldJob(fn func()) {
+	p.warmWorkerOnce.Do(func() {
+		p.warmExecCh = make(chan func(), 4)
+		ready := make(chan struct{})
+		go func() {
+			// Permanent zero-DC Clock-Hold keeper thread on AudioCore @ SCHED_FIFO 84 (sleeps 100% during playback).
+			runtime.LockOSThread()
+			_ = rt.PinDedicatedRTThread(rt.AudioCoreIndex(), 84, -16, "alsa-clockhold", p.logger)
+			close(ready)
+			for job := range p.warmExecCh {
+				job()
+			}
+		}()
+		<-ready
+	})
+	p.warmExecCh <- fn
 }
 
 func (p *Player) recordPeriod(readWait, writeDur time.Duration, frames, alsaRate int) {
@@ -236,6 +281,29 @@ func (p *Player) QueueNext(uri, title string) {
 	p.mu.Unlock()
 }
 
+func (p *Player) samePlayConfigLocked(opts PlayOptions) bool {
+	return p.activeOpts.CardIndex == opts.CardIndex &&
+		p.activeOpts.DSDMode == opts.DSDMode &&
+		p.activeOpts.BufferPreset == opts.BufferPreset &&
+		p.activeOpts.IOMode == opts.IOMode
+}
+
+func (p *Player) consumeStreamTeardownFlags() (keepWarm, broken bool) {
+	p.mu.Lock()
+	keepWarm = p.keepWarmNext
+	broken = p.sinkBroken
+	p.keepWarmNext = false
+	p.sinkBroken = false
+	p.mu.Unlock()
+	return keepWarm, broken
+}
+
+func (p *Player) markSinkBroken() {
+	p.mu.Lock()
+	p.sinkBroken = true
+	p.mu.Unlock()
+}
+
 // Play starts playback of the loaded URI on opts.CardIndex.
 func (p *Player) Play(opts PlayOptions) error {
 	p.mu.Lock()
@@ -248,6 +316,12 @@ func (p *Player) Play(opts PlayOptions) error {
 	}
 	uri := p.loadedURI
 	title := p.loadedTitle
+	// Ignore duplicate UPnP SOAP Play commands sent back-to-back for the already-active URI.
+	if p.state == "play" && p.source == "upnp" && p.cancel != nil && opts.StartSec == 0 &&
+		uri != "" && p.activeURI == uri && p.samePlayConfigLocked(opts) {
+		p.mu.Unlock()
+		return nil
+	}
 	p.mu.Unlock()
 
 	if strings.TrimSpace(uri) == "" {
@@ -268,6 +342,11 @@ func (p *Player) Play(opts PlayOptions) error {
 	p.cancel = cancel
 	p.done = done
 	p.seekCh = seekCh
+	p.activeURI = uri
+	p.activeOpts = opts
+	p.activeCloser = nil
+	p.keepWarmNext = false
+	p.sinkBroken = false
 	p.state = "play"
 	p.source = "upnp"
 	p.paused = false
@@ -276,7 +355,9 @@ func (p *Player) Play(opts PlayOptions) error {
 	p.lastErr = ""
 	p.mu.Unlock()
 
-	go p.playLoop(ctx, done, seekCh, uri, title, opts)
+	p.dispatchAudioJob(func() {
+		p.playLoop(ctx, done, seekCh, uri, title, opts)
+	})
 	return nil
 }
 
@@ -287,11 +368,20 @@ func (p *Player) PlayRawPCMStream(opts PlayOptions, sourceTag, inputPath string,
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
+	var closer io.Closer
+	if c, ok := r.(io.Closer); ok {
+		closer = c
+	}
 
 	p.mu.Lock()
 	p.cancel = cancel
 	p.done = done
 	p.seekCh = nil
+	p.activeURI = ""
+	p.activeOpts = opts
+	p.activeCloser = closer
+	p.keepWarmNext = false
+	p.sinkBroken = false
 	p.state = "play"
 	p.source = sourceTag
 	p.loadedURI = ""
@@ -304,7 +394,9 @@ func (p *Player) PlayRawPCMStream(opts PlayOptions, sourceTag, inputPath string,
 	p.lastErr = ""
 	p.mu.Unlock()
 
-	go p.playRawPCMLoop(ctx, done, opts, inputPath, r, channels, sampleRate, bitDepth)
+	p.dispatchAudioJob(func() {
+		p.playRawPCMLoop(ctx, done, opts, inputPath, r, channels, sampleRate, bitDepth)
+	})
 	return nil
 }
 
@@ -327,6 +419,11 @@ func (p *Player) PlayContainerStream(
 	p.cancel = cancel
 	p.done = done
 	p.seekCh = nil
+	p.activeURI = ""
+	p.activeOpts = opts
+	p.activeCloser = rc
+	p.keepWarmNext = false
+	p.sinkBroken = false
 	p.state = "play"
 	p.source = sourceTag
 	p.loadedURI = ""
@@ -337,7 +434,9 @@ func (p *Player) PlayContainerStream(
 	p.lastErr = ""
 	p.mu.Unlock()
 
-	go p.playContainerLoop(ctx, done, opts, title, rc, contentType, contentLen, onEnd)
+	p.dispatchAudioJob(func() {
+		p.playContainerLoop(ctx, done, opts, title, rc, contentType, contentLen, onEnd)
+	})
 	return nil
 }
 
@@ -356,11 +455,20 @@ func (p *Player) PlayRawFrameStream(
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
+	var closer io.Closer
+	if c, ok := r.(io.Closer); ok {
+		closer = c
+	}
 
 	p.mu.Lock()
 	p.cancel = cancel
 	p.done = done
 	p.seekCh = nil
+	p.activeURI = ""
+	p.activeOpts = opts
+	p.activeCloser = closer
+	p.keepWarmNext = false
+	p.sinkBroken = false
 	p.state = "play"
 	p.source = sourceTag
 	p.loadedURI = ""
@@ -373,7 +481,9 @@ func (p *Player) PlayRawFrameStream(
 	p.lastErr = ""
 	p.mu.Unlock()
 
-	go p.playRawFrameLoop(ctx, done, opts, inputPath, r, reqFmt, channels, alsaRate, isDSD, onEnd)
+	p.dispatchAudioJob(func() {
+		p.playRawFrameLoop(ctx, done, opts, inputPath, r, reqFmt, channels, alsaRate, isDSD, onEnd)
+	})
 	return nil
 }
 
@@ -389,6 +499,11 @@ func (p *Player) PlayTestbench(opts PlayOptions, cfg TestbenchConfig) error {
 	p.cancel = cancel
 	p.done = done
 	p.seekCh = nil
+	p.activeURI = ""
+	p.activeOpts = opts
+	p.activeCloser = nil
+	p.keepWarmNext = false
+	p.sinkBroken = false
 	p.state = "play"
 	p.source = "testbench"
 	p.loadedURI = ""
@@ -400,7 +515,9 @@ func (p *Player) PlayTestbench(opts PlayOptions, cfg TestbenchConfig) error {
 	p.lastErr = ""
 	p.mu.Unlock()
 
-	go p.playTestbenchLoop(ctx, done, opts, cfg)
+	p.dispatchAudioJob(func() {
+		p.playTestbenchLoop(ctx, done, opts, cfg)
+	})
 	return nil
 }
 
@@ -508,12 +625,17 @@ func (p *Player) waitWhilePaused(ctx context.Context, sink AudioSink, outMode st
 			return
 		}
 		if time.Now().After(deadline) {
+			_ = sink.Drain()
 			_ = sink.Drop()
 			p.mu.Lock()
 			for p.paused && ctx.Err() == nil {
 				p.pauseCond.Wait()
 			}
+			resumed := ctx.Err() == nil
 			p.mu.Unlock()
+			if resumed && p.AltsetGuard() && (outMode == "native" || outMode == "dop") {
+				p.writeAltsetGuardSilence(sink, outMode, channels, alsaRate, 15)
+			}
 			return
 		}
 		t0 := time.Now()
@@ -526,11 +648,17 @@ func (p *Player) waitWhilePaused(ctx context.Context, sink AudioSink, outMode st
 	}
 }
 
-func (p *Player) stopStreamKeepWarm() {
+func (p *Player) stopStream(keepWarm bool) {
 	p.mu.Lock()
 	cancel := p.cancel
 	done := p.done
 	sink := p.activeSink
+	closer := p.activeCloser
+	if cancel != nil {
+		p.keepWarmNext = keepWarm
+	} else {
+		p.keepWarmNext = false
+	}
 	p.paused = false
 	p.pauseCond.Broadcast()
 	p.mu.Unlock()
@@ -538,16 +666,37 @@ func (p *Player) stopStreamKeepWarm() {
 	if cancel != nil {
 		cancel()
 	}
-	if sink != nil {
+	if closer != nil {
+		_ = closer.Close()
+	}
+	if !keepWarm && sink != nil {
 		_ = sink.Drop()
 	}
 	if done != nil {
-		<-done
+		if keepWarm {
+			// Let the single in-flight ALSA period write finish without interrupting USB URBs
+			// so the live PLL-locked sink parks seamlessly into zero-DC Clock-Hold!
+			timer := time.NewTimer(250 * time.Millisecond)
+			select {
+			case <-done:
+				timer.Stop()
+			case <-timer.C:
+				p.markSinkBroken()
+				if sink != nil {
+					_ = sink.Drop()
+				}
+				<-done
+			}
+		} else {
+			<-done
+		}
 	}
 
 	p.mu.Lock()
 	p.state = "stop"
 	p.source = ""
+	p.activeURI = ""
+	p.activeCloser = nil
 	p.elapsed = 0
 	p.streamKind = ""
 	p.isDoPInput = false
@@ -559,20 +708,31 @@ func (p *Player) stopStreamKeepWarm() {
 	p.mu.Unlock()
 }
 
+func (p *Player) stopStreamKeepWarm() {
+	p.stopStream(true)
+}
+
+// StopKeepWarm stops active playback while parking the running ALSA sink in zero-DC Clock-Hold
+// (when ClockHoldDuration > 0) so track transitions preserve DAC PLL & USB UAC2 Altset lock.
+func (p *Player) StopKeepWarm() {
+	p.stopStream(true)
+}
+
 // StopSourceKeepWarm stops an active stream owned by sourceTag while preserving any warm Clock-Hold ALSA sink.
 func (p *Player) StopSourceKeepWarm(sourceTag string) {
 	p.mu.Lock()
 	same := p.source == sourceTag && p.cancel != nil
 	p.mu.Unlock()
 	if same {
-		p.stopStreamKeepWarm()
+		p.stopStream(true)
 	}
 }
 
-// Stop terminates playback, releases any warm Clock-Hold sink, and waits until the ALSA hardware device is completely closed.
+// Stop terminates playback, releases any warm Clock-Hold sink, and immediately frees the ALSA hardware device and DarkGate.
 func (p *Player) Stop() {
-	p.stopStreamKeepWarm()
+	p.stopStream(false)
 	p.CloseWarmSink()
+	p.flushHardwareGateIdle()
 }
 
 // Status returns a snapshot of the built-in player's state, including warm Clock-Hold & Bit-Perfect CRC32 proof.
@@ -649,23 +809,28 @@ func (g *gaplessSink) dropAndClose() {
 
 func (p *Player) playLoop(ctx context.Context, done chan struct{}, seekCh chan float64, uri, title string, opts PlayOptions) {
 	defer close(done)
-	defer p.pinAudioThread()()
 
 	var (
 		gs      gaplessSink
 		loopErr error
 	)
 	defer func() {
-		allowHold := ctx.Err() == nil && loopErr == nil
-		p.releaseOrParkSink(gs.sink, opts, gs.outMode, gs.channels, gs.rate, allowHold, ctx.Err() != nil)
+		keepWarm, broken := p.consumeStreamTeardownFlags()
+		allowHold := !broken && ((ctx.Err() == nil && loopErr == nil) || keepWarm)
+		dropOnClose := !allowHold && (ctx.Err() != nil || broken)
+		p.releaseOrParkSink(gs.sink, opts, gs.outMode, gs.channels, gs.rate, allowHold, dropOnClose)
 		gs.sink = nil
 		p.mu.Lock()
-		p.activeSink = nil
-		p.cancel = nil
-		p.done = nil
-		p.seekCh = nil
-		if p.state != "stop" {
-			p.state = "stop"
+		if p.done == done {
+			p.activeSink = nil
+			p.activeURI = ""
+			p.activeCloser = nil
+			p.cancel = nil
+			p.done = nil
+			p.seekCh = nil
+			if p.state != "stop" {
+				p.state = "stop"
+			}
 		}
 		p.mu.Unlock()
 	}()
@@ -698,6 +863,7 @@ func (p *Player) playLoop(ctx context.Context, done chan struct{}, seekCh chan f
 		if curURI != "" {
 			p.loadedURI = curURI
 			p.loadedTitle = curTitle
+			p.activeURI = curURI
 			p.elapsed = 0
 			p.duration = 0
 		}
@@ -730,7 +896,10 @@ func (p *Player) streamOne(ctx context.Context, seekCh chan float64, gs *gapless
 			"rate", alsaRate,
 		)
 	} else {
-		gs.drainAndClose()
+		if gs.sink != nil {
+			p.closeIncompatibleSink(gs.sink, gs.outMode, gs.channels, gs.rate)
+			gs.sink = nil
+		}
 		newSink, warmReused, openErr := p.acquireOrOpenSink(opts, candidates, outMode, info.Channels, alsaRate)
 		if newSink == nil {
 			return fmt.Errorf("open ALSA sink (%s %s @ %dHz): %w", info.Kind, outMode, alsaRate, openErr)
@@ -834,6 +1003,7 @@ func (p *Player) streamOne(ctx context.Context, seekCh chan float64, gs *gapless
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
+				p.markSinkBroken()
 				return err
 			}
 			p.bitProof.recordDMAWrite(dmaSlice, frames)
@@ -958,7 +1128,14 @@ func describeSignalPath(info StreamInfo, outMode string, outFmt uint32, alsaRate
 
 func (p *Player) playRawPCMLoop(ctx context.Context, done chan struct{}, opts PlayOptions, inputPath string, r io.Reader, channels, sampleRate, bitDepth int) {
 	defer close(done)
-	defer p.pinAudioThread()()
+	var reachedEOF bool
+	defer func() {
+		if !reachedEOF {
+			if c, ok := r.(io.Closer); ok {
+				_ = c.Close()
+			}
+		}
+	}()
 
 	info := StreamInfo{
 		Kind:         KindLPCM,
@@ -986,14 +1163,19 @@ func (p *Player) playRawPCMLoop(ctx context.Context, done chan struct{}, opts Pl
 
 	var writeErr error
 	defer func() {
-		allowHold := ctx.Err() == nil && writeErr == nil
-		p.releaseOrParkSink(sink, opts, outMode, channels, alsaRate, allowHold, true)
+		keepWarm, broken := p.consumeStreamTeardownFlags()
+		allowHold := !broken && ((ctx.Err() == nil && writeErr == nil) || keepWarm)
+		dropOnClose := !allowHold
+		p.releaseOrParkSink(sink, opts, outMode, channels, alsaRate, allowHold, dropOnClose)
 		p.mu.Lock()
-		p.activeSink = nil
-		p.cancel = nil
-		p.done = nil
-		p.state = "stop"
-		p.source = ""
+		if p.done == done {
+			p.activeSink = nil
+			p.activeCloser = nil
+			p.cancel = nil
+			p.done = nil
+			p.state = "stop"
+			p.source = ""
+		}
 		p.mu.Unlock()
 	}()
 
@@ -1047,6 +1229,7 @@ func (p *Player) playRawPCMLoop(ctx context.Context, done chan struct{}, opts Pl
 			if err := sink.WriteFrames(dmaSlice, frames); err != nil {
 				writeErr = err
 				if ctx.Err() == nil {
+					p.markSinkBroken()
 					p.logger.Warn("AirPlay ALSA write error", "err", err)
 				}
 				return
@@ -1062,6 +1245,7 @@ func (p *Player) playRawPCMLoop(ctx context.Context, done chan struct{}, opts Pl
 		}
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {
+				reachedEOF = true
 				p.bitProof.finalizeDecoderTrack("RAOP→DMA CRC32", false, false, "", -1, ingressCRC)
 			}
 			return
@@ -1080,20 +1264,25 @@ func (p *Player) playContainerLoop(
 	onEnd func(error),
 ) {
 	defer close(done)
-	defer p.pinAudioThread()()
 	defer rc.Close()
 
 	var playErr error
 	defer func() {
 		p.mu.Lock()
-		p.activeSink = nil
-		p.cancel = nil
-		p.done = nil
-		if playErr != nil && !errors.Is(playErr, context.Canceled) && !errors.Is(playErr, io.EOF) {
-			p.lastErr = playErr.Error()
+		if p.done == done {
+			p.activeSink = nil
+			p.activeCloser = nil
+			p.cancel = nil
+			p.done = nil
+			if playErr != nil && ctx.Err() == nil &&
+				!errors.Is(playErr, context.Canceled) &&
+				!errors.Is(playErr, io.EOF) &&
+				!errors.Is(playErr, io.ErrClosedPipe) {
+				p.lastErr = playErr.Error()
+			}
+			p.state = "stop"
+			p.source = ""
 		}
-		p.state = "stop"
-		p.source = ""
 		p.mu.Unlock()
 		if onEnd != nil {
 			onEnd(playErr)
@@ -1104,7 +1293,9 @@ func (p *Player) playContainerLoop(
 	info, err := ProbeAndParseStream(br, contentType, contentLen)
 	if err != nil {
 		playErr = err
-		p.logger.Error("container stream probe failed", "title", title, "err", err)
+		if ctx.Err() == nil {
+			p.logger.Error("container stream probe failed", "title", title, "err", err)
+		}
 		return
 	}
 
@@ -1116,8 +1307,10 @@ func (p *Player) playContainerLoop(
 		return
 	}
 	defer func() {
-		allowHold := ctx.Err() == nil && playErr == nil
-		p.releaseOrParkSink(sink, opts, outMode, info.Channels, alsaRate, allowHold, ctx.Err() != nil)
+		keepWarm, broken := p.consumeStreamTeardownFlags()
+		allowHold := !broken && ((ctx.Err() == nil && playErr == nil) || keepWarm)
+		dropOnClose := !allowHold && (ctx.Err() != nil || broken)
+		p.releaseOrParkSink(sink, opts, outMode, info.Channels, alsaRate, allowHold, dropOnClose)
 	}()
 
 	src, err := buildFrameSource(br, info, sink.Format(), outMode)
@@ -1168,6 +1361,9 @@ func (p *Player) playContainerLoop(
 			ingressCRC = crc32.Update(ingressCRC, crc32.IEEETable, dmaSlice)
 			tWrite := time.Now()
 			if err := sink.WriteFrames(dmaSlice, frames); err != nil {
+				if ctx.Err() == nil {
+					p.markSinkBroken()
+				}
 				playErr = err
 				return
 			}
@@ -1203,19 +1399,34 @@ func (p *Player) playRawFrameLoop(
 	onEnd func(error),
 ) {
 	defer close(done)
-	defer p.pinAudioThread()()
 
-	var playErr error
+	var (
+		playErr    error
+		reachedEOF bool
+	)
+	defer func() {
+		if !reachedEOF {
+			if c, ok := r.(io.Closer); ok {
+				_ = c.Close()
+			}
+		}
+	}()
 	defer func() {
 		p.mu.Lock()
-		p.activeSink = nil
-		p.cancel = nil
-		p.done = nil
-		if playErr != nil && !errors.Is(playErr, context.Canceled) && !errors.Is(playErr, io.EOF) {
-			p.lastErr = playErr.Error()
+		if p.done == done {
+			p.activeSink = nil
+			p.activeCloser = nil
+			p.cancel = nil
+			p.done = nil
+			if playErr != nil && ctx.Err() == nil &&
+				!errors.Is(playErr, context.Canceled) &&
+				!errors.Is(playErr, io.EOF) &&
+				!errors.Is(playErr, io.ErrClosedPipe) {
+				p.lastErr = playErr.Error()
+			}
+			p.state = "stop"
+			p.source = ""
 		}
-		p.state = "stop"
-		p.source = ""
 		p.mu.Unlock()
 		if onEnd != nil {
 			onEnd(playErr)
@@ -1244,8 +1455,10 @@ func (p *Player) playRawFrameLoop(
 		return
 	}
 	defer func() {
-		allowHold := ctx.Err() == nil && playErr == nil
-		p.releaseOrParkSink(sink, opts, outMode, channels, alsaRate, allowHold, ctx.Err() != nil)
+		keepWarm, broken := p.consumeStreamTeardownFlags()
+		allowHold := !broken && ((ctx.Err() == nil && playErr == nil) || keepWarm)
+		dropOnClose := !allowHold && (ctx.Err() != nil || broken)
+		p.releaseOrParkSink(sink, opts, outMode, channels, alsaRate, allowHold, dropOnClose)
 	}()
 
 	khz := fmt.Sprintf("%.1f kHz", float64(alsaRate)/1000.0)
@@ -1301,6 +1514,9 @@ func (p *Player) playRawFrameLoop(
 			}
 			tWrite := time.Now()
 			if err := sink.WriteFrames(writeSlice, frames); err != nil {
+				if ctx.Err() == nil {
+					p.markSinkBroken()
+				}
 				playErr = err
 				return
 			}
@@ -1315,7 +1531,9 @@ func (p *Player) playRawFrameLoop(
 			}
 		}
 		if readErr != nil {
-			if !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
+				reachedEOF = true
+			} else {
 				playErr = readErr
 			}
 			return
@@ -1354,7 +1572,6 @@ func convertRawFrameBytes(dst, src []byte, frames, channels int, srcFmt, dstFmt 
 
 func (p *Player) playTestbenchLoop(ctx context.Context, done chan struct{}, opts PlayOptions, cfg TestbenchConfig) {
 	defer close(done)
-	defer p.pinAudioThread()()
 
 	isDSD := cfg.Signal == "dsd_silence" || cfg.Signal == "dsd_tone"
 	alsaRate := cfg.SampleRate

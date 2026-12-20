@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -359,5 +360,197 @@ func TestMicroSliceQuantumAndBitProofWithAltsetGuard(t *testing.T) {
 	st := pl.Status()
 	if st.BitProof.State != "verified" || st.BitProof.VerifiedFrames != 960 || st.BitProof.VerifiedTracks != 1 {
 		t.Fatalf("expected BitProof verified (960 frames, 1 track), got %+v", st.BitProof)
+	}
+}
+
+func TestTrackTransitionPreemptionKeepsWarmSinkZeroDropAndIdempotentPlay(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	pl := New(logger)
+	pl.SetClockHold(3 * time.Second)
+	pl.SetAltsetGuard(true)
+	defer pl.Stop()
+
+	var (
+		mu          sync.Mutex
+		sinks       []*recordingSink
+		gateOffHits int
+	)
+	pl.SetPlaybackStateHook(func(active bool, _ int) {
+		if !active {
+			mu.Lock()
+			gateOffHits++
+			mu.Unlock()
+		}
+	})
+	pl.openSinkFn = func(cfg SinkConfig) (AudioSink, error) {
+		s := &recordingSink{cfg: cfg, frameBytes: BytesPerSample(cfg.Format) * cfg.Channels}
+		mu.Lock()
+		sinks = append(sinks, s)
+		mu.Unlock()
+		return s, nil
+	}
+
+	opts := PlayOptions{
+		CardIndex:    1,
+		DSDMode:      "native",
+		BufferPreset: BufferPresetBalanced,
+		IOMode:       IOModeRW,
+		DACFormats:   []string{"DSD_U32_BE", "S32_LE"},
+	}
+
+	// 1. SDM-Link DSD512 manual track skip (Stream 1 preempted mid-stream by Stream 2):
+	pr1, pw1 := io.Pipe()
+	if err := pl.PlayRawFrameStream(opts, "sdmlink", "DSD512 Track 1", "SDM-Link", pr1, FmtDSDU32BE, 2, 705600, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	chunk := bytes.Repeat([]byte{0x69}, 512*8)
+	if _, err := pw1.Write(chunk); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+
+	// Preempt mid-stream with Track 2 at the same DSD512 705.6 kHz rate:
+	pr2, pw2 := io.Pipe()
+	done2 := make(chan struct{})
+	if err := pl.PlayRawFrameStream(opts, "sdmlink", "DSD512 Track 2", "SDM-Link", pr2, FmtDSDU32BE, 2, 705600, true, func(error) {
+		close(done2)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pw2.Write(chunk); err != nil {
+		t.Fatal(err)
+	}
+	_ = pw2.Close()
+	<-done2
+
+	mu.Lock()
+	if len(sinks) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 warm DSD512 ALSA sink across SDM-Link skip, got %d opens", len(sinks))
+	}
+	sinks[0].mu.Lock()
+	dropped, closed := sinks[0].dropped, sinks[0].closed
+	sinks[0].mu.Unlock()
+	offHits := gateOffHits
+	mu.Unlock()
+
+	if dropped != 0 || closed != 0 || offHits != 0 {
+		t.Fatalf("expected 0 Drop(), 0 Close(), 0 DarkGate flaps across DSD512 skip; got drop=%d close=%d gateOff=%d",
+			dropped, closed, offHits)
+	}
+
+	// 2. UPnP SOAP Stop -> Load -> duplicate Play (3ms apart) must preserve warm sink & ignore duplicate Play:
+	wavA := makeTestWAV(44100, 44100) // 1.0s
+	var httpHits int
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		httpHits++
+		mu.Unlock()
+		http.ServeContent(w, r, "a.wav", time.Now(), bytes.NewReader(wavA))
+	}))
+	defer ts.Close()
+
+	pl.Load(ts.URL+"/a.wav", "UPnP A")
+	if err := pl.Play(opts); err != nil {
+		t.Fatal(err)
+	}
+	// Duplicate SOAP Play 2ms later for the exact same URI must be a no-op!
+	time.Sleep(2 * time.Millisecond)
+	if err := pl.Play(opts); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	// Soft UPnP SOAP Stop -> Load -> Play Track B at same 44.1 kHz rate:
+	pl.StopKeepWarm()
+	pl.Load(ts.URL+"/b.wav", "UPnP B")
+	if err := pl.Play(opts); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(25 * time.Millisecond)
+
+	mu.Lock()
+	totalOpens := len(sinks) // sink[0] = DSD512, sink[1] = 44.1k WAV reused across UPnP A -> SOAP Stop -> UPnP B!
+	var s1Drop, s1Close int
+	if len(sinks) >= 2 {
+		sinks[1].mu.Lock()
+		s1Drop, s1Close = sinks[1].dropped, sinks[1].closed
+		sinks[1].mu.Unlock()
+	}
+	hits := httpHits
+	offHits2 := gateOffHits
+	mu.Unlock()
+
+	if totalOpens != 2 || s1Drop != 0 || s1Close != 0 || hits != 2 || offHits2 != 0 {
+		t.Fatalf("UPnP warm transition failed: totalOpens=%d (want 2), s1Drop=%d, s1Close=%d, httpHits=%d (want 2), gateOff=%d",
+			totalOpens, s1Drop, s1Close, hits, offHits2)
+	}
+}
+
+type failingSink struct {
+	recordingSink
+	failErr error
+}
+
+func (s *failingSink) WriteFrames(_ []byte, _ int) error {
+	return s.failErr
+}
+
+func TestPlayRawFrameLoopWriteErrorClosesReaderAndUnblocksWriter(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	pl := New(logger)
+	defer pl.Stop()
+
+	pl.openSinkFn = func(cfg SinkConfig) (AudioSink, error) {
+		return &failingSink{
+			recordingSink: recordingSink{cfg: cfg, frameBytes: BytesPerSample(cfg.Format) * cfg.Channels},
+			failErr:       errors.New("simulated alsa write failure"),
+		}, nil
+	}
+
+	pr, pw := io.Pipe()
+	endCh := make(chan error, 1)
+	opts := PlayOptions{
+		CardIndex:    1,
+		DSDMode:      "native",
+		BufferPreset: BufferPresetBalanced,
+		IOMode:       IOModeMMAP,
+		DACFormats:   []string{"DSD_U32_BE"},
+	}
+	if err := pl.PlayRawFrameStream(opts, "sdmlink", "Fail Stream", "SDM-Link", pr, FmtDSDU32BE, 2, 705600, true, func(err error) {
+		endCh <- err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Writer continuously pushes chunks; once WriteFrames errors, playRawFrameLoop MUST close pr so pw.Write unblocks with ErrClosedPipe!
+	writerErrCh := make(chan error, 1)
+	go func() {
+		chunk := bytes.Repeat([]byte{0x69}, 4096)
+		for i := 0; i < 64; i++ {
+			if _, err := pw.Write(chunk); err != nil {
+				writerErrCh <- err
+				return
+			}
+		}
+		writerErrCh <- nil
+	}()
+
+	select {
+	case wErr := <-writerErrCh:
+		if !errors.Is(wErr, io.ErrClosedPipe) {
+			t.Fatalf("expected pw.Write to unblock with io.ErrClosedPipe, got %v", wErr)
+		}
+	case <-time.After(500 * time.Millisecond):
+		_ = pw.Close()
+		t.Fatal("deadlock: pw.Write stayed blocked after playRawFrameLoop WriteFrames failure")
+	}
+
+	select {
+	case pErr := <-endCh:
+		if pErr == nil {
+			t.Fatal("expected non-nil playErr on WriteFrames failure")
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("playRawFrameLoop did not finish")
 	}
 }

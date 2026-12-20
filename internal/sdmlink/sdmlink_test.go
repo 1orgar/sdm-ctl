@@ -544,3 +544,175 @@ func TestSDMLinkEndToEndStreamCRC32Proof(t *testing.T) {
 		t.Fatalf("payload mismatch: got %d bytes, want %d", backend.received.Len(), len(rawAudio))
 	}
 }
+
+type stalledSDMLinkBackend struct {
+	mu      sync.Mutex
+	readers []io.Reader
+}
+
+func (b *stalledSDMLinkBackend) SDMLinkAllowed() error { return nil }
+func (b *stalledSDMLinkBackend) StartSDMLinkStream(_, _ string, r io.Reader, _ uint32, _, _ int, _ bool) error {
+	b.mu.Lock()
+	b.readers = append(b.readers, r) // intentionally never read to force full sdmRingPipe!
+	b.mu.Unlock()
+	return nil
+}
+func (b *stalledSDMLinkBackend) StopSDMLinkStream() {}
+func (b *stalledSDMLinkBackend) SDMLinkBufferFillPermille() (uint16, bool) {
+	return 1000, false
+}
+
+type closingErrSDMLinkBackend struct{}
+
+func (b *closingErrSDMLinkBackend) SDMLinkAllowed() error { return nil }
+func (b *closingErrSDMLinkBackend) StartSDMLinkStream(_, _ string, r io.Reader, _ uint32, _, _ int, _ bool) error {
+	go func() {
+		var tmp [4096]byte
+		_, _ = io.ReadFull(r, tmp[:])
+		// Simulate playRawFrameLoop closing reader upon ALSA WriteFrames error while pipe is filling:
+		if c, ok := r.(io.Closer); ok {
+			_ = c.Close()
+		}
+	}()
+	return nil
+}
+func (b *closingErrSDMLinkBackend) StopSDMLinkStream()                        {}
+func (b *closingErrSDMLinkBackend) SDMLinkBufferFillPermille() (uint16, bool) { return 500, false }
+
+func TestUDPIsoFullPipeUnblocksOnTCPDropWithoutSDME(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	backend := &stalledSDMLinkBackend{}
+	srv := NewServer("127.0.0.1:0", backend, logger)
+	// Use a 32 KiB ring pipe so 40 UDP datagrams completely saturate pw and park serveUDPIsoSegment inside pw.Write!
+	srv.reusablePipe = newSDMRingPipe(32 * 1024)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("server start failed: %v", err)
+	}
+
+	tcpAddr := "127.0.0.1:" + strconv.Itoa(srv.Port())
+	ctrlConn, err := net.DialTimeout("tcp", tcpAddr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdr := SessionHeader{
+		Version:      ProtoVersion,
+		Flags:        FlagDSD | FlagUDPIso,
+		Format:       WireFmtDSDU32BE,
+		Channels:     2,
+		SampleRate:   705600,
+		PeriodFrames: 168,
+		StreamName:   "stalled-pipe-test",
+	}
+	if err := WriteSessionHeader(ctrlConn, hdr); err != nil {
+		t.Fatal(err)
+	}
+	ack, err := ReadAck(ctrlConn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessID, udpPort := DecodeHandshakeUDP(ack.AckSeq)
+
+	udpConn, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: int(udpPort)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpConn.Close()
+
+	// Blast 80 UDP packets (80 * 1344 = 107.5 KB > 32 KB pipe capacity) so serveUDPIsoSegment blocks inside pw.Write!
+	payload := bytes.Repeat([]byte{0x69}, 1344)
+	var pktBuf [MaxUDPDatagram]byte
+	for seq := uint32(1); seq <= 80; seq++ {
+		pkt := EncodeUDPPacket(pktBuf[:], UDPPacketHeader{
+			SessionID: sessID,
+			Flags:     0,
+			Seq:       seq,
+		}, payload, false)
+		_, _ = udpConn.Write(pkt)
+	}
+	time.Sleep(35 * time.Millisecond)
+
+	if !srv.SessionInfo().Active {
+		t.Fatal("expected session active while blocked on full pipe")
+	}
+
+	// Abruptly drop TCP control connection WITHOUT sending "SDME"!
+	tDrop := time.Now()
+	_ = ctrlConn.Close()
+
+	deadline := time.Now().Add(100 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if !srv.SessionInfo().Active {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if srv.SessionInfo().Active {
+		t.Fatalf("deadlock: handleConn failed to exit within 100ms (elapsed %v) after TCP drop on full pipe", time.Since(tDrop))
+	}
+}
+
+func TestReusablePipeReturnedAfterReaderErrorClose(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	backend := &closingErrSDMLinkBackend{}
+	srv := NewServer("127.0.0.1:0", backend, logger)
+	srv.reusablePipe = newSDMRingPipe(16 * 1024)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("server start failed: %v", err)
+	}
+
+	tcpAddr := "127.0.0.1:" + strconv.Itoa(srv.Port())
+	ctrlConn, err := net.DialTimeout("tcp", tcpAddr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteSessionHeader(ctrlConn, SessionHeader{
+		Version:      ProtoVersion,
+		Flags:        FlagDSD | FlagUDPIso,
+		Format:       WireFmtDSDU32BE,
+		Channels:     2,
+		SampleRate:   705600,
+		PeriodFrames: 168,
+		StreamName:   "reader-error-test",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ack, err := ReadAck(ctrlConn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessID, udpPort := DecodeHandshakeUDP(ack.AckSeq)
+	udpConn, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: int(udpPort)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpConn.Close()
+
+	payload := bytes.Repeat([]byte{0x69}, 1344)
+	var pktBuf [MaxUDPDatagram]byte
+	for seq := uint32(1); seq <= 40; seq++ {
+		pkt := EncodeUDPPacket(pktBuf[:], UDPPacketHeader{SessionID: sessID, Seq: seq}, payload, false)
+		_, _ = udpConn.Write(pkt)
+	}
+	_ = ctrlConn.Close()
+
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if !srv.SessionInfo().Active {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if srv.SessionInfo().Active {
+		t.Fatal("expected session inactive after reader error close")
+	}
+	if !srv.reusablePipe.TryClaimReusable() {
+		t.Fatal("reusablePipe leaked (inUse remained true after reader closed on error)")
+	}
+	srv.reusablePipe.ReleaseReusable()
+}

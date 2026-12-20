@@ -532,16 +532,18 @@
     const rt = d.rt || {};
 
     const mlock = rt.mem_locked ? " · MLOCK" : "";
+    const procPin = rt.process_pinned && rt.housekeeping_cpus ? ` · PROC[${rt.housekeeping_cpus}]` : "";
     const rtLabel = rt.enabled
-      ? `${rt.policy} P${rt.priority} · CPU #${rt.audio_core}/${rt.num_cpus}${mlock}`
-      : `${rt.policy || "SCHED_OTHER"} · CPU #${rt.audio_core ?? 0}/${rt.num_cpus || 1}${mlock}`;
+      ? `${rt.policy} P${rt.priority} · DMA#${rt.audio_core}/${rt.num_cpus}${procPin}${mlock}`
+      : `${rt.policy || "SCHED_OTHER"} · DMA#${rt.audio_core ?? 0}/${rt.num_cpus || 1}${procPin}${mlock}`;
     els.scopeRtSched.textContent = rtLabel;
     els.scopeRtSched.className = rt.policy === "SCHED_FIFO" ? "accent-green" : "accent-cyan";
     els.dacRtBadge.textContent = rtLabel;
     els.rtHeroTag.textContent = `RT: ${rtLabel}`;
 
     const gov = rt.governor ? ` · ${rt.governor}` : "";
-    els.scopeIrqs.textContent = `ETH:${rt.pinned_eth_irqs || 0} / USB:${rt.pinned_usb_irqs || 0}${gov}`;
+    const usbCore = rt.usb_irq_core !== undefined ? `(C${rt.usb_irq_core})` : "";
+    els.scopeIrqs.textContent = `ETH:${rt.pinned_eth_irqs || 0}(C0) / USB:${rt.pinned_usb_irqs || 0}${usbCore}${gov}`;
 
     els.scopeLastUs.textContent = `${d.last_jitter_us || 0} µs`;
     els.scopeP50.textContent = `${d.p50_us || 0} µs`;

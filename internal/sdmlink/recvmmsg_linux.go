@@ -21,17 +21,24 @@ type mmsghdr struct {
 // udpBatchReader reads up to 16 UDP datagrams per single Linux SYS_RECVMMSG syscall
 // to minimize kernel boundary crossings and NIC wakeup overhead during DSD512 streaming.
 type udpBatchReader struct {
-	conn *net.UDPConn
-	raw  syscall.RawConn
+	conn     *net.UDPConn
+	raw      syscall.RawConn
+	onPacket func(pkt []byte)
+	readFn   func(fd uintptr) bool
 
-	bufs  [udpBatchSize][MaxUDPDatagram]byte
-	iovs  [udpBatchSize]syscall.Iovec
-	msgs  [udpBatchSize]mmsghdr
-	lens  [udpBatchSize]int
+	count  int
+	sysErr error
+	bufs   [udpBatchSize][MaxUDPDatagram]byte
+	iovs   [udpBatchSize]syscall.Iovec
+	msgs   [udpBatchSize]mmsghdr
+	lens   [udpBatchSize]int
 }
 
-func newUDPBatchReader(conn *net.UDPConn) *udpBatchReader {
-	r := &udpBatchReader{conn: conn}
+func newUDPBatchReader(conn *net.UDPConn, onPacket func(pkt []byte)) *udpBatchReader {
+	r := &udpBatchReader{
+		conn:     conn,
+		onPacket: onPacket,
+	}
 	if raw, err := conn.SyscallConn(); err == nil {
 		r.raw = raw
 		for i := 0; i < udpBatchSize; i++ {
@@ -40,13 +47,42 @@ func newUDPBatchReader(conn *net.UDPConn) *udpBatchReader {
 			r.msgs[i].Hdr.Iov = &r.iovs[i]
 			r.msgs[i].Hdr.Iovlen = 1
 		}
+		r.readFn = r.doRecvmmsg
 	}
 	return r
 }
 
-// ReadBatch waits up to timeout for at least 1 datagram and drains up to 16 queued datagrams in one syscall.
-// Calls fn(datagram) synchronously for each received packet before buffers are reused.
-func (r *udpBatchReader) ReadBatch(timeout time.Duration, fn func(pkt []byte)) error {
+func (r *udpBatchReader) doRecvmmsg(fd uintptr) bool {
+	for i := 0; i < udpBatchSize; i++ {
+		r.msgs[i].Len = 0
+		r.msgs[i].Hdr.Flags = 0
+	}
+	// MSG_DONTWAIT after Go netpoller indicates socket readability drains all queued packets without blocking.
+	n, _, errno := syscall.Syscall6(
+		syscall.SYS_RECVMMSG,
+		fd,
+		uintptr(unsafe.Pointer(&r.msgs[0])),
+		uintptr(udpBatchSize),
+		uintptr(syscall.MSG_DONTWAIT),
+		0,
+		0,
+	)
+	if errno == syscall.EAGAIN || errno == syscall.EWOULDBLOCK {
+		return false // park on Go netpoller until readable or deadline
+	}
+	if errno != 0 {
+		r.sysErr = errno
+		return true
+	}
+	r.count = int(n)
+	for i := 0; i < r.count; i++ {
+		r.lens[i] = int(r.msgs[i].Len)
+	}
+	return true
+}
+
+// ReadBatch waits up to timeout for at least 1 datagram and drains up to 16 queued datagrams in one zero-alloc syscall.
+func (r *udpBatchReader) ReadBatch(timeout time.Duration) error {
 	_ = r.conn.SetReadDeadline(time.Now().Add(timeout))
 
 	if r.raw == nil {
@@ -54,51 +90,22 @@ func (r *udpBatchReader) ReadBatch(timeout time.Duration, fn func(pkt []byte)) e
 		if err != nil {
 			return err
 		}
-		fn(r.bufs[0][:n])
+		r.onPacket(r.bufs[0][:n])
 		return nil
 	}
 
-	var (
-		count   int
-		sysErr  error
-	)
-	err := r.raw.Read(func(fd uintptr) bool {
-		for i := 0; i < udpBatchSize; i++ {
-			r.msgs[i].Len = 0
-			r.msgs[i].Hdr.Flags = 0
-		}
-		// MSG_DONTWAIT after Go netpoller indicates socket readability drains all queued packets without blocking.
-		n, _, errno := syscall.Syscall6(
-			syscall.SYS_RECVMMSG,
-			fd,
-			uintptr(unsafe.Pointer(&r.msgs[0])),
-			uintptr(udpBatchSize),
-			uintptr(syscall.MSG_DONTWAIT),
-			0,
-			0,
-		)
-		if errno == syscall.EAGAIN || errno == syscall.EWOULDBLOCK {
-			return false // park on Go netpoller until readable or deadline
-		}
-		if errno != 0 {
-			sysErr = errno
-			return true
-		}
-		count = int(n)
-		for i := 0; i < count; i++ {
-			r.lens[i] = int(r.msgs[i].Len)
-		}
-		return true
-	})
+	r.count = 0
+	r.sysErr = nil
+	err := r.raw.Read(r.readFn)
 	if err != nil {
 		return err
 	}
-	if sysErr != nil {
-		return sysErr
+	if r.sysErr != nil {
+		return r.sysErr
 	}
-	for i := 0; i < count; i++ {
+	for i := 0; i < r.count; i++ {
 		if r.lens[i] > 0 && r.lens[i] <= MaxUDPDatagram {
-			fn(r.bufs[i][:r.lens[i]])
+			r.onPacket(r.bufs[i][:r.lens[i]])
 		}
 	}
 	return nil

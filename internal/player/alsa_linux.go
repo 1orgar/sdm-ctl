@@ -259,7 +259,14 @@ func (s *linuxALSASink) writeFramesMMAPSlice(buf []byte, frames int) error {
 				s.nextSliceAt = s.nextSliceAt.Add(chunkDur)
 			}
 			if wait := time.Until(s.nextSliceAt); wait > 150*time.Microsecond {
-				time.Sleep(wait)
+				// Sleep directly via Linux kernel high-resolution hrtimer on this locked SCHED_FIFO 85 thread
+				// (avoiding Go runtime time.Sleep gopark -> housekeeping-core timer wakeup jitter!).
+				ns := wait.Nanoseconds()
+				ts := syscall.Timespec{
+					Sec:  ns / 1_000_000_000,
+					Nsec: ns % 1_000_000_000,
+				}
+				_ = syscall.Nanosleep(&ts, nil)
 			}
 		}
 	}
@@ -288,9 +295,9 @@ func (s *linuxALSASink) writeFramesRW(buf []byte, frames int) error {
 			if errors.Is(err, syscall.EINTR) {
 				continue
 			}
-			if errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ESTRPIPE) {
+			if errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ESTRPIPE) || errors.Is(err, syscall.EBADFD) {
 				if prepErr := ioctlNoArg(fd, ioctlPCMPrepare); prepErr != nil {
-					return fmt.Errorf("alsa xrun recovery prepare: %w", prepErr)
+					return fmt.Errorf("alsa xrun/setup recovery prepare: %w", prepErr)
 				}
 				continue
 			}
@@ -331,14 +338,25 @@ func (s *linuxALSASink) writeFramesMMAP(buf []byte, frames int) error {
 			if errors.Is(err, syscall.EINTR) {
 				continue
 			}
+			if errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ESTRPIPE) || errors.Is(err, syscall.EBADFD) {
+				if prepErr := ioctlNoArg(fd, ioctlPCMPrepare); prepErr != nil {
+					return fmt.Errorf("alsa mmap sync_ptr recovery prepare: %w", prepErr)
+				}
+				s.applPtr = 0
+				s.lastBufferedFrames = 0
+				s.nextSliceAt = time.Time{}
+				continue
+			}
 			return fmt.Errorf("alsa sync_ptr: %w", err)
 		}
 
-		if sp.State == sndPCMStateXRun || sp.State == 0 {
+		if sp.State == sndPCMStateXRun || sp.State == sndPCMStateSetup || sp.State == sndPCMStateSuspended || sp.State == 0 {
 			if err := ioctlNoArg(fd, ioctlPCMPrepare); err != nil {
-				return fmt.Errorf("alsa mmap xrun prepare: %w", err)
+				return fmt.Errorf("alsa mmap xrun/setup prepare: %w", err)
 			}
 			s.applPtr = 0
+			s.lastBufferedFrames = 0
+			s.nextSliceAt = time.Time{}
 			continue
 		}
 
@@ -401,6 +419,18 @@ func (s *linuxALSASink) writeFramesMMAP(buf []byte, frames int) error {
 			AvailMin: uint64(s.periodFrames),
 		}
 		if err := ioctlPtr(fd, ioctlPCMSyncPtr, unsafe.Pointer(&commit)); err != nil {
+			if errors.Is(err, syscall.EINTR) {
+				continue
+			}
+			if errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ESTRPIPE) || errors.Is(err, syscall.EBADFD) {
+				if prepErr := ioctlNoArg(fd, ioctlPCMPrepare); prepErr != nil {
+					return fmt.Errorf("alsa mmap commit recovery prepare: %w", prepErr)
+				}
+				s.applPtr = 0
+				s.lastBufferedFrames = 0
+				s.nextSliceAt = time.Time{}
+				continue
+			}
 			return fmt.Errorf("alsa mmap commit sync_ptr: %w", err)
 		}
 
@@ -411,6 +441,15 @@ func (s *linuxALSASink) writeFramesMMAP(buf []byte, frames int) error {
 		}
 		if sp.State == sndPCMStatePrepared && s.applPtr >= thresh {
 			if err := ioctlNoArg(fd, ioctlPCMStart); err != nil && !errors.Is(err, syscall.EBADFD) {
+				if errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ESTRPIPE) {
+					if prepErr := ioctlNoArg(fd, ioctlPCMPrepare); prepErr != nil {
+						return fmt.Errorf("alsa mmap start recovery prepare: %w", prepErr)
+					}
+					s.applPtr = 0
+					s.lastBufferedFrames = 0
+					s.nextSliceAt = time.Time{}
+					continue
+				}
 				return fmt.Errorf("alsa mmap start: %w", err)
 			}
 		}
@@ -453,7 +492,14 @@ func (s *linuxALSASink) Drop() error {
 		return nil
 	}
 	s.applPtr = 0
-	return ioctlNoArg(s.fd, ioctlPCMDrop)
+	s.lastBufferedFrames = 0
+	s.nextSliceAt = time.Time{}
+	if err := ioctlNoArg(s.fd, ioctlPCMDrop); err != nil {
+		return err
+	}
+	// Leave an open sink in PREPARED rather than SETUP so subsequent writes resume without EBADFD.
+	_ = ioctlNoArg(s.fd, ioctlPCMPrepare)
+	return nil
 }
 
 func (s *linuxALSASink) Drain() error {

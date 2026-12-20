@@ -9,7 +9,7 @@ import (
 	"sync"
 )
 
-const gcFreezeSafetyLimitBytes int64 = 64 << 20 // 64 MiB soft ceiling while GC is frozen
+const gcFreezeSafetyLimitBytes int64 = 96 << 20 // 96 MiB soft ceiling while GC is frozen
 
 // GCFreezeStatus reports Go runtime GC Freeze & zero-STW heap metrics (H6).
 type GCFreezeStatus struct {
@@ -129,13 +129,15 @@ func (c *GCFreezeController) Status() GCFreezeStatus {
 }
 
 func (c *GCFreezeController) reconcileLocked() {
-	wantFreeze := c.enabled && c.streaming && c.uiSubscribers == 0
+	// Engage GC Freeze whenever ALSA is actively streaming (even with Web UI SSE open;
+	// the 96 MiB soft memory ceiling protects RAM while preventing mid-track % heap GC pauses!).
+	wantFreeze := c.enabled && c.streaming
 	if wantFreeze && !c.frozen {
 		debug.SetMemoryLimit(gcFreezeSafetyLimitBytes)
 		debug.SetGCPercent(-1)
 		c.frozen = true
 		if c.logger != nil {
-			c.logger.Info("GC Freeze engaged for headless audio stream", "safety_limit_mb", gcFreezeSafetyLimitBytes>>20)
+			c.logger.Info("GC Freeze engaged for active audio stream", "safety_limit_mb", gcFreezeSafetyLimitBytes>>20, "ui_subscribers", c.uiSubscribers)
 		}
 	} else if !wantFreeze && c.frozen {
 		debug.SetGCPercent(c.origGCPercent)
