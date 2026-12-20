@@ -1,6 +1,6 @@
 # sdm-ctl
 
-> **Zero-daemon, zero-dependency, single-binary (`CGO_ENABLED=0`) bit-perfect audio transport & SDM testbench for ARM64 Linux SBCs.**
+> **Zero-daemon, zero-dependency, single-binary (`CGO_ENABLED=0`) bit-perfect audio transport & SDM testbench for ARM64, ARMv7 (32-bit `armhf`), and x86_64 Linux SBCs.**
 > *Powered by AMR · Canonical reference implementation of [IETF `draft-sholokhov-sdmlink-00`](https://datatracker.ietf.org/doc/draft-sholokhov-sdmlink/) ([sdm-lab.org](https://sdm-lab.org/))*
 
 `sdm-ctl` replaces an entire stack of heavy Linux audio daemons (`mpd`, `upmpdcli`, `shairport-sync`, `nqptp`, `avahi-daemon`, `squeezelite`) with a **single ~8 MB static Go binary (~3.7 MB RSS at runtime)** talking directly to Linux ALSA hardware via raw kernel ioctls and zero-copy `MMAP_INTERLEAVED` DMA rings.
@@ -106,18 +106,26 @@ make run-dev
 # Open http://localhost:8080
 ```
 
-### Build ARM64 `.deb` Package (Zero Dependencies)
+### Build `.deb` Packages (ARM64, 32-Bit ARMv7 `armhf`, x86_64 — Zero Dependencies)
 
 ```bash
-# Cross-compile static ARM64 binary (CGO_ENABLED=0) & build .deb via nfpm
-make deb VERSION=0.8.0
-# Output: dist/sdm-ctl_0.8.0_arm64.deb
+# Cross-compile static ARM64 binary & build .deb (NanoPi NEO3, Pi 4/5 64-bit)
+make deb VERSION=0.8.5
+# Output: dist/sdm-ctl_0.8.5_arm64.deb
+
+# Cross-compile static 32-bit ARMv7 binary & build armhf .deb (BeagleBone Black AM335x, Pi 2/3 32-bit, Allo Sparky)
+make deb-armv7 VERSION=0.8.5
+# Output: dist/sdm-ctl_0.8.5_armhf.deb
+
+# Cross-compile static x86_64 binary & build amd64 .deb (Intel NUC / mini-PC NAA)
+make deb-amd64 VERSION=0.8.5
+# Output: dist/sdm-ctl_0.8.5_amd64.deb
 ```
 
-Install on DietPi / Debian ARM64 (e.g. NanoPi NEO3, Raspberry Pi):
+Install on DietPi / Debian (`arm64`, `armhf`, or `amd64`):
 
 ```bash
-apt install ./sdm-ctl_0.8.0_arm64.deb
+apt install ./sdm-ctl_0.8.5_arm64.deb   # or ./sdm-ctl_0.8.5_armhf.deb on 32-bit ARMv7
 ```
 
 > **Note:** If you previously installed `shairport-sync`, `nqptp`, or `avahi-daemon`, you can safely purge them so ports `5000` and `5353` are exclusively handled by `sdm-ctl`:

@@ -159,8 +159,14 @@ func findPlaybackControls(fd int) (vol *ctlElemMeta, sw *ctlElemMeta) {
 		}
 
 		if info.Type == ctlElemTypeInteger && strings.Contains(lower, "volume") {
-			minV := int64(binary.LittleEndian.Uint64(info.Value[0:8]))
-			maxV := int64(binary.LittleEndian.Uint64(info.Value[8:16]))
+			var minV, maxV int64
+			if unsafe.Sizeof(uintptr(0)) == 8 {
+				minV = int64(binary.LittleEndian.Uint64(info.Value[0:8]))
+				maxV = int64(binary.LittleEndian.Uint64(info.Value[8:16]))
+			} else {
+				minV = int64(int32(binary.LittleEndian.Uint32(info.Value[0:4])))
+				maxV = int64(int32(binary.LittleEndian.Uint32(info.Value[4:8])))
+			}
 			if maxV > minV {
 				meta := &ctlElemMeta{id: info.ID, name: name, count: info.Count, min: minV, max: maxV}
 				// Prefer explicit "Playback Volume" over generic controls.
@@ -182,12 +188,18 @@ func findPlaybackControls(fd int) (vol *ctlElemMeta, sw *ctlElemMeta) {
 }
 
 func readElem(fd int, id sndCtlElemID) ([128]int64, error) {
-	var val sndCtlElemValue
+	var (
+		val sndCtlElemValue
+		out [128]int64
+	)
 	val.ID = id
 	if err := ctlIoctl(fd, ioctlCtlElemRead, unsafe.Pointer(&val)); err != nil {
-		return val.Values, err
+		return out, err
 	}
-	return val.Values, nil
+	for i, v := range val.Values {
+		out[i] = int64(v)
+	}
+	return out, nil
 }
 
 func writeElemUniform(fd int, id sndCtlElemID, count uint32, v int64) error {
@@ -197,7 +209,7 @@ func writeElemUniform(fd int, id sndCtlElemID, count uint32, v int64) error {
 		count = 128
 	}
 	for i := uint32(0); i < count; i++ {
-		val.Values[i] = v
+		val.Values[i] = int(v)
 	}
 	return ctlIoctl(fd, ioctlCtlElemWrite, unsafe.Pointer(&val))
 }

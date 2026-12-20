@@ -34,7 +34,7 @@ type sndCtlElemID struct {
 	Index     uint32
 }
 
-// sndCtlElemList matches Linux 64-bit `struct snd_ctl_elem_list` (80 bytes).
+// sndCtlElemList matches `struct snd_ctl_elem_list` (80 bytes on 64-bit, 72 bytes on 32-bit).
 type sndCtlElemList struct {
 	Offset   uint32
 	Space    uint32
@@ -42,29 +42,28 @@ type sndCtlElemList struct {
 	Count    uint32
 	PIDs     uintptr
 	Reserved [50]byte
-	_        [6]byte // 8-byte struct tail alignment on 64-bit
 }
 
-// sndCtlElemInfo matches Linux 64-bit `struct snd_ctl_elem_info` (272 bytes).
+// sndCtlElemInfo matches `struct snd_ctl_elem_info` (272 bytes on both 64-bit and 32-bit).
 type sndCtlElemInfo struct {
 	ID       sndCtlElemID
 	Type     int32
 	Access   uint32
 	Count    uint32
 	Owner    int32
-	Value    [128]byte // union: integer { int64 min, max, step } at offset 0..24
+	Value    [128]byte // union: integer { long min, max, step } (3x4B on 32-bit, 3x8B on 64-bit)
 	Dimen    [4]uint16
 	Reserved [56]byte
 }
 
-// sndCtlElemValue matches Linux 64-bit `struct snd_ctl_elem_value` (1224 bytes).
+// sndCtlElemValue matches `struct snd_ctl_elem_value` (1224B on 64-bit, 712B on armv7 EABI, 708B on 386).
 type sndCtlElemValue struct {
 	ID       sndCtlElemID
 	Indirect uint32
-	_        uint32      // 8-byte alignment padding before union
-	Values   [128]int64  // union: long value[128]
-	TStamp   [2]int64    // struct timespec (16 bytes)
-	Reserved [112]byte
+	_        ctlValueAlignPad
+	Values   [128]int // `long value[128]` (512B on 32-bit, 1024B on 64-bit)
+	TStamp   [2]int   // struct timespec (8B on 32-bit, 16B on 64-bit)
+	Reserved [128 - unsafe.Sizeof([2]int{})]byte
 }
 
 // MixerInfo summarizes UAC2 hardware mixer capabilities and current state for a DAC.

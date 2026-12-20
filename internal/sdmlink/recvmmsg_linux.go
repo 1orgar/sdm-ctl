@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux && !386
 
 package sdmlink
 
@@ -11,12 +11,16 @@ import (
 
 const udpBatchSize = 16
 
-// mmsghdr matches 64-bit Linux kernel `struct mmsghdr` (64 bytes on arm64/amd64).
+// mmsghdr matches Linux kernel `struct mmsghdr` (64 bytes on 64-bit, 32 bytes on 32-bit armv7).
 type mmsghdr struct {
 	Hdr syscall.Msghdr
 	Len uint32
-	_   [4]byte
 }
+
+var (
+	_ [8*unsafe.Sizeof(uintptr(0)) - unsafe.Sizeof(mmsghdr{})]byte
+	_ [unsafe.Sizeof(mmsghdr{}) - 8*unsafe.Sizeof(uintptr(0))]byte
+)
 
 // udpBatchReader reads up to 16 UDP datagrams per single Linux SYS_RECVMMSG syscall
 // to minimize kernel boundary crossings and NIC wakeup overhead during DSD512 streaming.

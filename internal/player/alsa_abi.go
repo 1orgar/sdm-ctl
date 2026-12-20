@@ -118,6 +118,14 @@ func ioc(dir, typ, nr, size uintptr) uintptr {
 	return (dir << 30) | (size << 16) | (typ << 8) | nr
 }
 
+// ALSA frame counters follow kernel word size (`unsigned long` / `long` in <uapi/sound/asound.h>):
+// 32-bit on armv7/386 and 64-bit on arm64/amd64. Since ioctl numbers encode sizeof(struct ...),
+// matching word size avoids ENOTTY on 32-bit kernels (e.g. BeagleBone Black AM335x).
+type (
+	uframes = uintptr // snd_pcm_uframes_t
+	sframes = int     // snd_pcm_sframes_t
+)
+
 var (
 	ioctlPCMHWRefine     = ioc(iocRead|iocWrite, 'A', 0x10, unsafe.Sizeof(sndPCMHWParams{}))
 	ioctlPCMHWParams     = ioc(iocRead|iocWrite, 'A', 0x11, unsafe.Sizeof(sndPCMHWParams{}))
@@ -141,7 +149,7 @@ type sndInterval struct {
 	Flags uint32 // bit0: openmin, bit1: openmax, bit2: integer, bit3: empty
 }
 
-// sndPCMHWParams matches Linux 64-bit `struct snd_pcm_hw_params` (608 bytes).
+// sndPCMHWParams matches `struct snd_pcm_hw_params` (608 bytes on 64-bit, 604 bytes on 32-bit).
 type sndPCMHWParams struct {
 	Flags     uint32
 	Masks     [hwParamLastMask - hwParamFirstMask + 1]sndMask
@@ -154,52 +162,63 @@ type sndPCMHWParams struct {
 	MSBits    uint32
 	RateNum   uint32
 	RateDen   uint32
-	FIFOSize  uint64
+	FIFOSize  uframes
 	Reserved  [64]byte
 }
 
-// sndPCMSWParams matches Linux 64-bit `struct snd_pcm_sw_params` (136 bytes).
+// sndPCMSWParams matches `struct snd_pcm_sw_params` (136 bytes on 64-bit, 104 bytes on 32-bit).
 type sndPCMSWParams struct {
 	TStampMode       int32
 	PeriodStep       uint32
 	SleepMin         uint32
-	_                uint32 // 64-bit alignment padding before uint64
-	AvailMin         uint64
-	XferAlign        uint64
-	StartThreshold   uint64
-	StopThreshold    uint64
-	SilenceThreshold uint64
-	SilenceSize      uint64
-	Boundary         uint64
+	AvailMin         uframes
+	XferAlign        uframes
+	StartThreshold   uframes
+	StopThreshold    uframes
+	SilenceThreshold uframes
+	SilenceSize      uframes
+	Boundary         uframes
 	Proto            uint32
 	TStampType       uint32
 	Reserved         [56]byte
 }
 
-// sndXferi matches Linux 64-bit `struct snd_xferi` (24 bytes).
+// sndXferi matches `struct snd_xferi` (24 bytes on 64-bit, 12 bytes on 32-bit).
 type sndXferi struct {
-	Result int64
+	Result sframes
 	Buf    uintptr
-	Frames uint64
+	Frames uframes
 }
 
-// sndPCMSyncPtr matches Linux 64-bit `struct snd_pcm_sync_ptr` (136 bytes).
-type sndPCMSyncPtr struct {
-	Flags uint32
-	_     uint32 // 8-byte alignment padding before union s
-	// union s: struct snd_pcm_mmap_status (56 bytes) padded to 64 bytes
+type sndPCMMmapStatus struct {
 	State          int32
 	Pad1           int32
-	HWPtr          uint64
-	TStamp         [2]int64
+	HWPtr          uframes
+	TStamp         [2]sframes
 	SuspendedState int32
-	Pad3           int32
-	AudioTStamp    [2]int64
-	SPad           [8]byte
-	// union c: struct snd_pcm_mmap_control (16 bytes) padded to 64 bytes
-	ApplPtr  uint64
-	AvailMin uint64
-	CPad     [48]byte
+	AudioTStamp    [2]sframes
+}
+
+type sndPCMSyncPtrUnionS struct {
+	sndPCMMmapStatus
+	_ [64 - unsafe.Sizeof(sndPCMMmapStatus{})]byte
+}
+
+type sndPCMMmapControl struct {
+	ApplPtr  uframes
+	AvailMin uframes
+}
+
+type sndPCMSyncPtrUnionC struct {
+	sndPCMMmapControl
+	_ [64 - unsafe.Sizeof(sndPCMMmapControl{})]byte
+}
+
+// sndPCMSyncPtr matches `struct snd_pcm_sync_ptr` (136 bytes on 64-bit, 132 bytes on 32-bit).
+type sndPCMSyncPtr struct {
+	Flags uint32
+	sndPCMSyncPtrUnionS
+	sndPCMSyncPtrUnionC
 }
 
 func (p *sndPCMHWParams) initAny() {

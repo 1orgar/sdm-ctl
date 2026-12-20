@@ -31,11 +31,11 @@ type ethtoolEEE struct {
 	Reserved       [2]uint32
 }
 
-// ifreqEthtool matches 64-bit Linux `struct ifreq` (40 bytes: 16B ifr_name + 8B ifr_data + 16B pad).
+// ifreqEthtool matches Linux `struct ifreq` (40 bytes on 64-bit, 32 bytes on 32-bit armv7).
 type ifreqEthtool struct {
 	Name [16]byte
 	Data uintptr
-	Pad  [16]byte
+	Pad  [24 - unsafe.Sizeof(uintptr(0))]byte
 }
 
 type savedNICEEE struct {

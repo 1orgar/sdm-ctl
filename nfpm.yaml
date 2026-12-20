@@ -1,10 +1,10 @@
 name: sdm-ctl
-arch: arm64
+arch: "${DEB_ARCH}"
 platform: linux
 version: "${VERSION}"
 section: sound
 priority: optional
-maintainer: SDM Lab <dev@sdm-ctl.local>
+maintainer: SDM Lab <dev@sdm-lab.org>
 description: |
   SDM Control Plane — zero-dependency self-contained audio transport and SDM testbench:
   direct ALSA Native DSD512 / DoP / FLAC / WAV / AIFF / LPCM engine (zero MPD, zero CGO),
@@ -13,7 +13,7 @@ description: |
   automatic RT SCHED_FIFO CPU/IRQ pinning, 64-bit DAC Testbench, and OLED Determinism Scope UI.
 
 contents:
-  - src: ./dist/sdm-ctl-linux-arm64
+  - src: ./dist/sdm-ctl-linux-pkg
     dst: /usr/local/bin/sdm-ctl
     file_info:
       mode: 0755

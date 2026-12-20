@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/alicebob/alac"
+	"github.com/sdm-ctl/sdm-ctl/internal/airplay/alac"
 	"github.com/sdm-ctl/sdm-ctl/internal/rt"
 )
 

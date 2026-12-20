@@ -3,7 +3,6 @@ module github.com/sdm-ctl/sdm-ctl
 go 1.23.2
 
 require (
-	github.com/alicebob/alac v0.0.0-20251224094718-0cfeed25bc2f
 	github.com/grandcat/zeroconf v1.0.0
 	github.com/mewkiz/flac v1.0.14
 )

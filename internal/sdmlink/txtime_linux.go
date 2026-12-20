@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux && !386
 
 package sdmlink
 
@@ -29,7 +29,9 @@ type txTimeSocket struct {
 	conn    *net.UDPConn
 	enabled bool
 	clockID int32
-	oob     [24]byte // 16-byte cmsghdr + 8-byte uint64 ns timestamp on 64-bit Linux
+	oobLen  int
+	tsOff   int
+	oob     [24]byte // 16B cmsghdr + 8B uint64 on 64-bit (24B); 12B cmsghdr + 8B uint64 on 32-bit (20B)
 }
 
 func newTxTimeSocket(conn *net.UDPConn, enable bool) *txTimeSocket {
@@ -60,10 +62,19 @@ func newTxTimeSocket(conn *net.UDPConn, enable bool) *txTimeSocket {
 		if sockErr == 0 {
 			s.enabled = true
 			s.clockID = clk
-			// Pre-populate constant 64-bit Linux cmsghdr fields (len=24, level=SOL_SOCKET, type=SCM_TXTIME).
-			binary.LittleEndian.PutUint64(s.oob[0:8], 24)
-			binary.LittleEndian.PutUint32(s.oob[8:12], uint32(syscall.SOL_SOCKET))
-			binary.LittleEndian.PutUint32(s.oob[12:16], uint32(soTxTime))
+			if unsafe.Sizeof(uintptr(0)) == 8 {
+				s.tsOff = 16
+				s.oobLen = 24
+				binary.LittleEndian.PutUint64(s.oob[0:8], 24)
+				binary.LittleEndian.PutUint32(s.oob[8:12], uint32(syscall.SOL_SOCKET))
+				binary.LittleEndian.PutUint32(s.oob[12:16], uint32(soTxTime))
+			} else {
+				s.tsOff = 12
+				s.oobLen = 20
+				binary.LittleEndian.PutUint32(s.oob[0:4], 20)
+				binary.LittleEndian.PutUint32(s.oob[4:8], uint32(syscall.SOL_SOCKET))
+				binary.LittleEndian.PutUint32(s.oob[8:12], uint32(soTxTime))
+			}
 			break
 		}
 	}
@@ -92,8 +103,8 @@ func (s *txTimeSocket) WriteAt(wire []byte, launchNs int64) (int, error) {
 	if !s.enabled || launchNs <= 0 {
 		return s.conn.Write(wire)
 	}
-	binary.LittleEndian.PutUint64(s.oob[16:24], uint64(launchNs))
-	n, _, err := s.conn.WriteMsgUDP(wire, s.oob[:], nil)
+	binary.LittleEndian.PutUint64(s.oob[s.tsOff:s.tsOff+8], uint64(launchNs))
+	n, _, err := s.conn.WriteMsgUDP(wire, s.oob[:s.oobLen], nil)
 	if err != nil {
 		// Interface lacks ETF qdisc -> disable SO_TXTIME fallback seamlessly for remaining packets.
 		s.enabled = false

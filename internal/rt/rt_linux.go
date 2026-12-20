@@ -113,6 +113,19 @@ func PinDedicatedRTThread(core, fifoPriority, niceFallback int, role string, log
 	}
 
 	if fifoPriority > 0 {
+		// On single-core boards (e.g. BeagleBone Black AM335x, NumCPUs == 1), all userland threads
+		// share CPU 0 with Linux kernel threaded IRQ handlers (`irq/*`, running at SCHED_FIFO 50).
+		// Cap userland RT priority below 50 on 1-core CPUs so USB/Ethernet hardware IRQ threads are never starved!
+		if layout.NumCPUs <= 1 && fifoPriority >= 50 {
+			switch {
+			case fifoPriority >= 85:
+				fifoPriority = 45
+			case fifoPriority >= 80:
+				fifoPriority = 44
+			default:
+				fifoPriority = 40
+			}
+		}
 		param := schedParam{Priority: int32(fifoPriority)}
 		_, _, errno := syscall.Syscall(
 			syscall.SYS_SCHED_SETSCHEDULER,
