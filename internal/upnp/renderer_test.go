@@ -158,6 +158,76 @@ func TestRendererDescriptionAndSOAPFlow(t *testing.T) {
 	}
 }
 
+func TestUpdateSDMLinkCapabilitiesRefreshesDescriptionXMLAndSSDPHeader(t *testing.T) {
+	backend := &fakeBackend{}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	// Simulate boot without USB DAC attached (MaxDSD=0, MaxPCM=192000):
+	renderer := NewRenderer(Config{
+		FriendlyName: "SDM Lab DMR",
+		UDN:          "uuid:11111111-2222-5333-8444-555555555555",
+		SDMLink: SDMLinkAnnouncement{
+			Enabled: true,
+			Port:    49153,
+			UDPPort: 49153,
+			MTU:     1360,
+			MaxDSD:  0,
+			MaxPCM:  192000,
+		},
+	}, backend, logger)
+	ssdp := newSSDPResponder(renderer.cfg, 49152, logger)
+	renderer.mu.Lock()
+	renderer.ssdp = ssdp
+	renderer.mu.Unlock()
+
+	ts := httptest.NewServer(renderer.Handler())
+	defer ts.Close()
+
+	// Verify initial boot-without-DAC advertisement: dsd="0" pcm="192000"
+	resp0, err := http.Get(ts.URL + "/upnp/description.xml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body0, _ := io.ReadAll(resp0.Body)
+	resp0.Body.Close()
+	if !strings.Contains(string(body0), `dsd="0"`) || !strings.Contains(string(body0), `pcm="192000"`) {
+		t.Fatalf("expected initial dsd=0 pcm=192000 in description.xml, got: %s", string(body0))
+	}
+	if extra0 := ssdp.extraHeaders(); !strings.Contains(extra0, "dsd=0;pcm=192000") {
+		t.Fatalf("expected initial dsd=0;pcm=192000 in SSDP X-SDM-LINK, got: %q", extra0)
+	}
+
+	// Simulate hot-plugging Topping E30 II Lite (768 kHz PCM + DSD512):
+	renderer.UpdateSDMLinkCapabilities(768000, 512)
+
+	resp1, err := http.Get(ts.URL + "/upnp/description.xml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body1, _ := io.ReadAll(resp1.Body)
+	resp1.Body.Close()
+	if !strings.Contains(string(body1), `dsd="512"`) || !strings.Contains(string(body1), `pcm="768000"`) ||
+		!strings.Contains(string(body1), "dsd=512;pcm=768000") {
+		t.Fatalf("expected hot-plug updated dsd=512 pcm=768000 in description.xml, got: %s", string(body1))
+	}
+	if extra1 := ssdp.extraHeaders(); !strings.Contains(extra1, "dsd=512;pcm=768000") {
+		t.Fatalf("expected hot-plug updated dsd=512;pcm=768000 in SSDP X-SDM-LINK, got: %q", extra1)
+	}
+
+	// Also verify request without host:port (hits cached r.descXML branch)
+	reqNoPort, _ := http.NewRequest(http.MethodGet, "http://sdm-ctl/upnp/description.xml", nil)
+	recNoPort := httptest.NewRecorder()
+	renderer.Handler().ServeHTTP(recNoPort, reqNoPort)
+	if !strings.Contains(recNoPort.Body.String(), `dsd="512"`) || !strings.Contains(recNoPort.Body.String(), `pcm="768000"`) {
+		t.Fatalf("expected cached descXML to have dsd=512 pcm=768000, got: %s", recNoPort.Body.String())
+	}
+
+	// Simulate unplugging USB DAC (drops back to dsd="0" pcm="192000"):
+	renderer.UpdateSDMLinkCapabilities(192000, 0)
+	if extra2 := ssdp.extraHeaders(); !strings.Contains(extra2, "dsd=0;pcm=192000") {
+		t.Fatalf("expected unplug reset to dsd=0;pcm=192000, got: %q", extra2)
+	}
+}
+
 func soapCall(t *testing.T, url, service, action, inner string) string {
 	t.Helper()
 	payload := `<?xml version="1.0" encoding="utf-8"?>` +

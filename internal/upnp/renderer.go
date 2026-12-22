@@ -38,6 +38,7 @@ type Renderer struct {
 	nextMetadata    string
 	running         bool
 	listenPort      int
+	ssdp            *ssdpResponder
 
 	subMu      sync.Mutex
 	subs       map[string]*genaSub
@@ -103,9 +104,13 @@ func (r *Renderer) StatusString() string {
 
 // Start launches the UPnP HTTP server and SSDP multicast responder until ctx is cancelled.
 func (r *Renderer) Start(ctx context.Context) error {
-	ln, err := net.Listen("tcp", r.cfg.ListenAddr)
+	r.mu.RLock()
+	listenAddr := r.cfg.ListenAddr
+	r.mu.RUnlock()
+
+	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
-		return fmt.Errorf("upnp listen %s: %w", r.cfg.ListenAddr, err)
+		return fmt.Errorf("upnp listen %s: %w", listenAddr, err)
 	}
 	tcpAddr, _ := ln.Addr().(*net.TCPAddr)
 	port := 49152
@@ -120,15 +125,18 @@ func (r *Renderer) Start(ctx context.Context) error {
 		Handler:           r.mux,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	ssdp := newSSDPResponder(r.cfg, port, r.logger)
+	ssdp.notifyOnUpdate = true
+	r.ssdp = ssdp
+	cfgSnap := r.cfg
 	r.mu.Unlock()
 
 	r.logger.Info("built-in UPnP DMR listening",
 		"addr", ln.Addr().String(),
-		"udn", r.cfg.UDN,
-		"friendly_name", r.cfg.FriendlyName,
+		"udn", cfgSnap.UDN,
+		"friendly_name", cfgSnap.FriendlyName,
 	)
 
-	ssdp := newSSDPResponder(r.cfg, port, r.logger)
 	go ssdp.Run(ctx)
 
 	go func() {
@@ -150,21 +158,53 @@ func (r *Renderer) Start(ctx context.Context) error {
 	return nil
 }
 
+// UpdateSDMLinkCapabilities refreshes <X_SDMLINK> in /upnp/description.xml and X-SDM-LINK in SSDP
+// whenever a USB DAC is hot-plugged, unplugged, or switched via SelectDAC.
+func (r *Renderer) UpdateSDMLinkCapabilities(maxPCM, maxDSD int) {
+	r.mu.Lock()
+	if !r.cfg.SDMLink.Enabled {
+		r.mu.Unlock()
+		return
+	}
+	if r.cfg.SDMLink.MaxPCM == maxPCM && r.cfg.SDMLink.MaxDSD == maxDSD {
+		r.mu.Unlock()
+		return
+	}
+	r.cfg.SDMLink.MaxPCM = maxPCM
+	r.cfg.SDMLink.MaxDSD = maxDSD
+	r.descXML = buildDeviceDescription(r.cfg, "")
+	hdr := r.cfg.SDMLink.HeaderValue()
+	ssdp := r.ssdp
+	r.mu.Unlock()
+
+	if r.logger != nil {
+		r.logger.Info("updated UPnP/SSDP SDM-Link DAC capabilities", "max_pcm", maxPCM, "max_dsd", maxDSD)
+	}
+	if ssdp != nil {
+		ssdp.UpdateSDMLinkHeader(hdr)
+	}
+}
+
 func (r *Renderer) registerRoutes() {
 	r.mux.HandleFunc("/upnp/description.xml", func(w http.ResponseWriter, req *http.Request) {
+		r.mu.RLock()
+		cfgSnap := r.cfg
+		descSnap := r.descXML
+		r.mu.RUnlock()
+
 		presURL := ""
 		if host, _, err := net.SplitHostPort(req.Host); err == nil && host != "" {
 			webPort := "8080"
-			if _, p, err := net.SplitHostPort(r.cfg.WebUIAddr); err == nil && p != "" {
+			if _, p, err := net.SplitHostPort(cfgSnap.WebUIAddr); err == nil && p != "" {
 				webPort = p
 			}
 			presURL = fmt.Sprintf("http://%s:%s/", host, webPort)
 		}
 		if presURL != "" {
-			writeXML(w, http.StatusOK, buildDeviceDescription(r.cfg, presURL))
+			writeXML(w, http.StatusOK, buildDeviceDescription(cfgSnap, presURL))
 			return
 		}
-		writeXML(w, http.StatusOK, r.descXML)
+		writeXML(w, http.StatusOK, descSnap)
 	})
 	r.mux.HandleFunc("/upnp/scpd/AVTransport.xml", func(w http.ResponseWriter, _ *http.Request) {
 		writeXML(w, http.StatusOK, r.avtSCPD)

@@ -24,6 +24,9 @@ type Publisher struct {
 	httpServer    *zeroconf.Server
 	raopServer    *zeroconf.Server
 	sdmLinkServer *zeroconf.Server
+	maxPCM        int
+	maxDSD        int
+	started       bool
 	closed        bool
 }
 
@@ -43,13 +46,14 @@ func NewPublisher(logger *slog.Logger, friendlyName string, httpPort, raopPort, 
 	}
 }
 
-// Start publishes _http._tcp and optionally _raop._tcp on active LAN IPv4 interfaces.
+// Start publishes _http._tcp, _sdmlink._tcp, and optionally _raop._tcp on active LAN IPv4 interfaces.
 func (p *Publisher) Start(advertiseAirPlay bool) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
 		return nil
 	}
+	p.started = true
 
 	ips, ifaces := lanIPv4sAndIfaces()
 	if len(ips) == 0 {
@@ -84,14 +88,14 @@ func (p *Publisher) Start(advertiseAirPlay bool) error {
 			p.sdmLinkPort,
 			p.hostName,
 			ips,
-			[]string{"proto=sdmlink-v1", "udp=iso", "mtu=1360", "features=reconfig,clock-hold,txtime", "dsd=512", "pcm=768000"},
+			p.sdmLinkTXTRecordsLocked(),
 			ifaces,
 		)
 		if err != nil {
 			p.logger.Warn("mDNS register _sdmlink._tcp failed", "err", err)
 		} else {
 			p.sdmLinkServer = srv
-			p.logger.Info("mDNS published SDM-Link (_sdmlink._tcp)", "host", p.hostName+".local", "port", p.sdmLinkPort, "ips", ips)
+			p.logger.Info("mDNS published SDM-Link (_sdmlink._tcp)", "host", p.hostName+".local", "port", p.sdmLinkPort, "ips", ips, "max_pcm", p.maxPCM, "max_dsd", p.maxDSD)
 		}
 	}
 
@@ -99,6 +103,65 @@ func (p *Publisher) Start(advertiseAirPlay bool) error {
 		p.startRAOPLocked(ips, ifaces)
 	}
 	return nil
+}
+
+func (p *Publisher) sdmLinkTXTRecordsLocked() []string {
+	pcm := p.maxPCM
+	if pcm <= 0 {
+		pcm = 192000
+	}
+	return []string{
+		"proto=sdmlink-v1",
+		"udp=iso",
+		"mtu=1360",
+		"features=reconfig,clock-hold,txtime",
+		fmt.Sprintf("dsd=%d", p.maxDSD),
+		fmt.Sprintf("pcm=%d", pcm),
+	}
+}
+
+// UpdateSDMLinkCapabilities updates the Bonjour _sdmlink._tcp TXT record on USB DAC hot-plug / switch.
+func (p *Publisher) UpdateSDMLinkCapabilities(maxPCM, maxDSD int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.sdmLinkPort <= 0 {
+		return
+	}
+	if !p.started {
+		p.maxPCM = maxPCM
+		p.maxDSD = maxDSD
+		return
+	}
+	if p.maxPCM == maxPCM && p.maxDSD == maxDSD && p.sdmLinkServer != nil {
+		return
+	}
+	p.maxPCM = maxPCM
+	p.maxDSD = maxDSD
+
+	if p.sdmLinkServer != nil {
+		p.sdmLinkServer.Shutdown()
+		p.sdmLinkServer = nil
+	}
+	ips, ifaces := lanIPv4sAndIfaces()
+	if len(ips) == 0 {
+		return
+	}
+	srv, err := zeroconf.RegisterProxy(
+		p.friendlyName,
+		"_sdmlink._tcp",
+		"local.",
+		p.sdmLinkPort,
+		p.hostName,
+		ips,
+		p.sdmLinkTXTRecordsLocked(),
+		ifaces,
+	)
+	if err != nil {
+		p.logger.Warn("mDNS re-register _sdmlink._tcp failed", "err", err)
+		return
+	}
+	p.sdmLinkServer = srv
+	p.logger.Info("mDNS updated SDM-Link (_sdmlink._tcp) capabilities", "max_pcm", maxPCM, "max_dsd", maxDSD)
 }
 
 // SetAirPlayAdvertised dynamically publishes or unpublishes _raop._tcp (e.g. when Input Mode changes).

@@ -235,6 +235,7 @@ func main() {
 			raopPort = airplaySrv.Port()
 		}
 		mdnsPub = mdns.NewPublisher(logger, svc.FriendlyName(), webPort, raopPort, sdmLinkPort, mac)
+		mdnsPub.UpdateSDMLinkCapabilities(maxPCM, maxDSD)
 		inMode := svc.InputMode()
 		advertiseAirPlay := airplayStarted && (inMode == control.InputModeAuto || inMode == control.InputModeAirPlay)
 		if err := mdnsPub.Start(advertiseAirPlay); err != nil {
@@ -244,6 +245,13 @@ func main() {
 			mdnsPub.SetAirPlayAdvertised(airplayStarted && enabled)
 		}
 	}
+
+	svc.SetDACCapabilitiesHook(func(curMaxPCM, curMaxDSD int) {
+		dmr.UpdateSDMLinkCapabilities(curMaxPCM, curMaxDSD)
+		if mdnsPub != nil {
+			mdnsPub.UpdateSDMLinkCapabilities(curMaxPCM, curMaxDSD)
+		}
+	})
 
 	svc.SetAirPlayHooks(
 		airplaySrv.StatusString,

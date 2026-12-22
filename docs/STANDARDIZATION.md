@@ -119,6 +119,9 @@ Informational RFC in the Independent Submission Stream.
 Datatracker URL:
   https://datatracker.ietf.org/doc/draft-sholokhov-sdmlink/
 
+IANA Service Name Registry (assigned 2026-12-17):
+  "sdmlink" (tcp & udp) — https://www.iana.org/assignments/service-names-port-numbers
+
 Canonical Specification & Compiled Artifacts:
   https://sdm-lab.org/spec/
   https://sdm-lab.org/rfc/draft-sholokhov-sdmlink-00

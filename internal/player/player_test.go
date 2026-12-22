@@ -554,3 +554,175 @@ func TestPlayRawFrameLoopWriteErrorClosesReaderAndUnblocksWriter(t *testing.T) {
 		t.Fatal("playRawFrameLoop did not finish")
 	}
 }
+
+func makeTestDoPWAV(rate, frames int) []byte {
+	dataSize := frames * 2 * 3 // 24-bit stereo DoP (6 bytes/frame)
+	var buf bytes.Buffer
+	buf.WriteString("RIFF")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(36+dataSize))
+	buf.WriteString("WAVE")
+	buf.WriteString("fmt ")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(16))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(2))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(rate))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(rate*6))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(6))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(24))
+	buf.WriteString("data")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(dataSize))
+	payload := make([]byte, dataSize)
+	for f := 0; f < frames; f++ {
+		marker := byte(0x05)
+		if f&1 == 1 {
+			marker = 0xFA
+		}
+		for ch := 0; ch < 2; ch++ {
+			off := (f*2 + ch) * 3
+			payload[off+0] = 0x69
+			payload[off+1] = 0x69
+			payload[off+2] = marker
+		}
+	}
+	buf.Write(payload)
+	return buf.Bytes()
+}
+
+func TestBaseRateAltset1PCMPrimerOnCrossFamilyDSDAndHighRateNOSPCM(t *testing.T) {
+	// 1. Decision matrix verification for needsBaseRatePCMPrimer:
+	cases := []struct {
+		name     string
+		prevMode string
+		prevRate int
+		outMode  string
+		alsaRate int
+		want     bool
+	}{
+		{"cold start Native DSD512 44.1k", "", 0, "native", 705600, false},
+		{"same-family Native DSD512 44.1k -> 44.1k", "native", 705600, "native", 705600, false},
+		{"same-family Native DSD256 -> DSD512 44.1k", "native", 352800, "native", 705600, false},
+		{"cross-family Native DSD512 705.6k -> 768k", "native", 705600, "native", 768000, true},
+		{"cross-family Native DSD512 768k -> 705.6k", "native", 768000, "native", 705600, true},
+		{"same-family Native DSD512 768k -> NOS PCM 768k", "native", 768000, "pcm", 768000, true},
+		{"cross-family DoP 352.8k -> NOS PCM 768k", "dop", 352800, "pcm", 768000, true},
+		{"same-family Native DSD512 705.6k -> base PCM 44.1k", "native", 705600, "pcm", 44100, false},
+		{"cross-family NOS PCM 705.6k -> NOS PCM 768k", "pcm", 705600, "pcm", 768000, true},
+		{"cross-family base PCM 44.1k -> base PCM 48k", "pcm", 44100, "pcm", 48000, false},
+	}
+	for _, tc := range cases {
+		if got := needsBaseRatePCMPrimer(tc.prevMode, tc.prevRate, tc.outMode, tc.alsaRate); got != tc.want {
+			t.Fatalf("%s: needsBaseRatePCMPrimer(%q, %d, %q, %d) = %v, want %v",
+				tc.name, tc.prevMode, tc.prevRate, tc.outMode, tc.alsaRate, got, tc.want)
+		}
+	}
+
+	// 2. End-to-end sink opening sequence with AltsetGuard + ClockHold enabled:
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	pl := New(logger)
+	pl.SetClockHold(2 * time.Second)
+	pl.SetAltsetGuard(true)
+	defer pl.Stop()
+
+	var (
+		mu    sync.Mutex
+		sinks []*recordingSink
+	)
+	pl.openSinkFn = func(cfg SinkConfig) (AudioSink, error) {
+		s := &recordingSink{cfg: cfg, frameBytes: BytesPerSample(cfg.Format) * cfg.Channels}
+		mu.Lock()
+		sinks = append(sinks, s)
+		mu.Unlock()
+		return s, nil
+	}
+
+	optsNative := PlayOptions{
+		CardIndex:    1,
+		DSDMode:      "native",
+		BufferPreset: BufferPresetBalanced,
+		IOMode:       IOModeMMAP,
+		DACFormats:   []string{"DSD_U32_BE", "S32_LE"},
+	}
+	dsdChunk := bytes.Repeat([]byte{0x69}, 512*8)
+
+	// Step A: Play Native DSD512 @ 705,600 Hz (44.1k crystal, 22.5792 MHz):
+	doneA := make(chan struct{})
+	if err := pl.PlayRawFrameStream(optsNative, "sdmlink", "Like Flames (44.1k)", "SDM-Link",
+		bytes.NewReader(dsdChunk), FmtDSDU32BE, 2, 705600, true, func(error) { close(doneA) }); err != nil {
+		t.Fatal(err)
+	}
+	<-doneA
+
+	// Step B: Switch directly to Native DSD512 @ 768,000 Hz (48k crystal, 24.576 MHz):
+	// Must execute intermediate Altset 1 FmtS32LE @ 48,000 Hz (IOModeRW) primer before opening FmtDSDU32BE @ 768,000 Hz!
+	doneB := make(chan struct{})
+	if err := pl.PlayRawFrameStream(optsNative, "sdmlink", "Prove (48k)", "SDM-Link",
+		bytes.NewReader(dsdChunk), FmtDSDU32BE, 2, 768000, true, func(error) { close(doneB) }); err != nil {
+		t.Fatal(err)
+	}
+	<-doneB
+
+	mu.Lock()
+	if len(sinks) != 3 {
+		mu.Unlock()
+		t.Fatalf("expected 3 sink opens (705.6k DSD -> 48k S32_LE primer -> 768k DSD), got %d", len(sinks))
+	}
+	primer1 := sinks[1]
+	target1 := sinks[2]
+	mu.Unlock()
+
+	primer1.mu.Lock()
+	p1Cfg, p1Frames, p1Drained, p1Closed := primer1.cfg, primer1.frames, primer1.drained, primer1.closed
+	primer1.mu.Unlock()
+	if p1Cfg.Format != FmtS32LE || p1Cfg.Rate != 48000 || p1Cfg.IOMode != IOModeRW || p1Frames < 1700 || p1Drained != 1 || p1Closed != 1 {
+		t.Fatalf("unexpected cross-family DSD primer sink: cfg=%+v frames=%d drained=%d closed=%d",
+			p1Cfg, p1Frames, p1Drained, p1Closed)
+	}
+	if target1.cfg.Format != FmtDSDU32BE || target1.cfg.Rate != 768000 {
+		t.Fatalf("expected target DSD512 768k sink after primer, got %+v", target1.cfg)
+	}
+
+	// Step C: Play DoP @ 352,800 Hz (44.1k crystal) -> HQ NOS PCM @ 768,000 Hz (48k crystal):
+	// First transition 768k DSD -> 352.8k DoP triggers a 44,100 Hz primer, then 352.8k DoP -> 768k PCM triggers a 48,000 Hz primer!
+	optsDoP := optsNative
+	optsDoP.DSDMode = "dop"
+	dopWAV := makeTestDoPWAV(352800, 256)
+	doneC := make(chan struct{})
+	if err := pl.PlayContainerStream(optsDoP, "upnp", "DoP 352.8k", io.NopCloser(bytes.NewReader(dopWAV)), "audio/wav", int64(len(dopWAV)), func(error) {
+		close(doneC)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-doneC
+
+	pcmChunk := make([]byte, 512*8)
+	doneD := make(chan struct{})
+	if err := pl.PlayRawFrameStream(optsDoP, "sdmlink", "WINNER HQ NOS 768k", "SDM-Link",
+		bytes.NewReader(pcmChunk), FmtS32LE, 2, 768000, false, func(error) { close(doneD) }); err != nil {
+		t.Fatal(err)
+	}
+	<-doneD
+
+	mu.Lock()
+	if len(sinks) != 7 {
+		mu.Unlock()
+		t.Fatalf("expected 7 total sink opens after DoP 352.8k -> PCM 768k, got %d", len(sinks))
+	}
+	primer44 := sinks[3]
+	dopSink := sinks[4]
+	primer48 := sinks[5]
+	nosSink := sinks[6]
+	mu.Unlock()
+
+	if primer44.cfg.Format != FmtS32LE || primer44.cfg.Rate != 44100 || dopSink.cfg.Format != FmtS32LE || dopSink.cfg.Rate != 352800 {
+		t.Fatalf("unexpected 44.1k primer / DoP 352.8k sequence: primer=%+v dop=%+v", primer44.cfg, dopSink.cfg)
+	}
+	primer48.mu.Lock()
+	p48Cfg, p48Drained, p48Closed := primer48.cfg, primer48.drained, primer48.closed
+	primer48.mu.Unlock()
+	if p48Cfg.Format != FmtS32LE || p48Cfg.Rate != 48000 || p48Cfg.IOMode != IOModeRW || p48Drained != 1 || p48Closed != 1 {
+		t.Fatalf("expected 48k S32_LE primer before 768k NOS PCM, got cfg=%+v drained=%d closed=%d", p48Cfg, p48Drained, p48Closed)
+	}
+	if nosSink.cfg.Format != FmtS32LE || nosSink.cfg.Rate != 768000 {
+		t.Fatalf("expected 768k S32_LE NOS PCM target sink, got %+v", nosSink.cfg)
+	}
+}

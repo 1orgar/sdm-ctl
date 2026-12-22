@@ -124,6 +124,7 @@ type Service struct {
 	sdmLinkDisconnFn func()
 
 	mu             sync.RWMutex
+	dacCapsChangedFn func(maxPCM, maxDSD int)
 	dac            *alsa.CardInfo
 	preferredDACID string
 	availableDACs  []alsa.CardInfo
@@ -333,6 +334,30 @@ func (s *Service) SetSDMLinkHooks(statusFn func() string, infoFn func() sdmlink.
 	s.sdmLinkDisconnFn = disconnectFn
 }
 
+// SetDACCapabilitiesHook registers a callback invoked whenever the active USB DAC's
+// PCM/DSD capabilities may have changed (startup, USB hot-plug/unplug, or SelectDAC).
+func (s *Service) SetDACCapabilitiesHook(fn func(maxPCM, maxDSD int)) {
+	s.mu.Lock()
+	s.dacCapsChangedFn = fn
+	s.mu.Unlock()
+	s.notifyDACCapabilitiesChanged()
+}
+
+func (s *Service) notifyDACCapabilitiesChanged() {
+	s.mu.RLock()
+	fn := s.dacCapsChangedFn
+	s.mu.RUnlock()
+	if fn == nil {
+		return
+	}
+	_, maxPCM, supportsDSD := s.SlimProtoCapabilities()
+	maxDSD := 0
+	if supportsDSD {
+		maxDSD = 512
+	}
+	fn(maxPCM, maxDSD)
+}
+
 // SetSlimProtoServer updates and persists the Music Assistant / LMS server address (empty = auto discovery).
 func (s *Service) SetSlimProtoServer(addr string) {
 	s.mu.Lock()
@@ -391,6 +416,7 @@ func (s *Service) RescanHardware(_ context.Context) (*alsa.CardInfo, error) {
 		s.dac = nil
 		s.availableDACs = nil
 		s.mu.Unlock()
+		s.notifyDACCapabilitiesChanged()
 		return nil, err
 	}
 	if len(cards) == 0 {
@@ -398,6 +424,7 @@ func (s *Service) RescanHardware(_ context.Context) (*alsa.CardInfo, error) {
 		s.dac = nil
 		s.availableDACs = nil
 		s.mu.Unlock()
+		s.notifyDACCapabilitiesChanged()
 		return nil, alsa.ErrNoUSBDACFound
 	}
 
@@ -430,6 +457,7 @@ func (s *Service) RescanHardware(_ context.Context) (*alsa.CardInfo, error) {
 		_ = alsa.SetHardwareVolume(selected.Index, 100)
 	}
 
+	s.notifyDACCapabilitiesChanged()
 	return selected, nil
 }
 
@@ -470,6 +498,7 @@ func (s *Service) SelectDAC(_ context.Context, cardID string) (*alsa.CardInfo, e
 
 	s.persistState()
 	s.alsaRead.ResetXRun()
+	s.notifyDACCapabilitiesChanged()
 	return chosen, nil
 }
 

@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -32,13 +33,15 @@ var ssdpTargets = []string{
 }
 
 type ssdpResponder struct {
-	udn          string
-	friendlyName string
-	httpPort     int
-	sdmLinkHdr   string
-	serverUA     string
-	bootID       int64
-	logger       *slog.Logger
+	mu             sync.RWMutex
+	udn            string
+	friendlyName   string
+	httpPort       int
+	sdmLinkHdr     string
+	notifyOnUpdate bool
+	serverUA       string
+	bootID         int64
+	logger         *slog.Logger
 }
 
 func newSSDPResponder(cfg Config, httpPort int, logger *slog.Logger) *ssdpResponder {
@@ -59,13 +62,30 @@ func sanitizeSSDPHeader(v string) string {
 	return strings.TrimSpace(v)
 }
 
+func (s *ssdpResponder) UpdateSDMLinkHeader(hdr string) {
+	s.mu.Lock()
+	changed := s.sdmLinkHdr != hdr
+	s.sdmLinkHdr = hdr
+	doNotify := changed && s.notifyOnUpdate
+	s.mu.Unlock()
+	if !doNotify {
+		return
+	}
+	if maddr, err := net.ResolveUDPAddr("udp4", ssdpMulticastAddr); err == nil {
+		go s.sendNotifyAll(maddr, "ssdp:alive")
+	}
+}
+
 func (s *ssdpResponder) extraHeaders() string {
-	if s.sdmLinkHdr == "" {
+	s.mu.RLock()
+	hdr := s.sdmLinkHdr
+	s.mu.RUnlock()
+	if hdr == "" {
 		return ""
 	}
 	var b strings.Builder
 	b.WriteString("X-SDM-LINK: ")
-	b.WriteString(s.sdmLinkHdr)
+	b.WriteString(hdr)
 	b.WriteString("\r\n")
 	if s.friendlyName != "" {
 		b.WriteString("X-SDM-LINK-NAME: ")
@@ -76,7 +96,10 @@ func (s *ssdpResponder) extraHeaders() string {
 }
 
 func (s *ssdpResponder) activeTargets() []string {
-	if s.sdmLinkHdr == "" {
+	s.mu.RLock()
+	hdr := s.sdmLinkHdr
+	s.mu.RUnlock()
+	if hdr == "" {
 		return ssdpTargets
 	}
 	out := make([]string, 0, len(ssdpTargets)+1)
