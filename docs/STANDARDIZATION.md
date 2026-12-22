@@ -1,7 +1,11 @@
 # Публикация `SDM-Link v1` в IETF Datatracker, IANA и RFC Editor (ISE)
 
 - **Официальная публикация в IETF Datatracker (`Posted`, Submission `#174381`):** https://datatracker.ietf.org/doc/draft-sholokhov-sdmlink/
-- **Заявка в реестр IANA Service Name (`sdmlink`, RFC 6335):** **`[IANA #1499563]`** *(подана 2026-12-16, `_sdmlink._tcp` / `_sdmlink._udp`)*
+- **Официальная регистрация в реестре IANA Service Name and Transport Protocol Port Number Registry (RFC 6335, тикет `[IANA #1499563]`, зарегистрировано `2026-12-17`):** https://www.iana.org/assignments/service-names-port-numbers
+  ```text
+  sdmlink  tcp  SDM-Link Isochronous PCM/DSD Audio  SDM Lab  Kirill Sholokhov  2026-12-17  draft-sholokhov-sdmlink-00  Defined TXT keys: proto, udp, mtu, features, dsd, pcm (draft-sholokhov-sdmlink-00, Section 3.1)
+  sdmlink  udp  SDM-Link Isochronous PCM/DSD Audio  SDM Lab  Kirill Sholokhov  2026-12-17  draft-sholokhov-sdmlink-00  Defined TXT keys: proto, udp, mtu, features, dsd, pcm (draft-sholokhov-sdmlink-00, Section 3.1)
+  ```
 - **IETF HTML Reader:** https://datatracker.ietf.org/doc/html/draft-sholokhov-sdmlink-00
 - **Скомпилированные артефакты (`0 errors, 0 flaws` в `idnits 2.17.1`):**
   - [`docs/draft-sholokhov-sdmlink-00.xml`](draft-sholokhov-sdmlink-00.xml) — RFCXML v3 (`https://sdm-lab.org/rfc/draft-sholokhov-sdmlink-00.xml`)

@@ -1,7 +1,7 @@
 # sdm-ctl
 
 > **Zero-daemon, zero-dependency, single-binary (`CGO_ENABLED=0`) bit-perfect audio transport & SDM testbench for ARM64, ARMv7 (32-bit `armhf`), and x86_64 Linux SBCs.**
-> *Powered by AMR · Canonical reference implementation of [IETF `draft-sholokhov-sdmlink-00`](https://datatracker.ietf.org/doc/draft-sholokhov-sdmlink/) ([sdm-lab.org](https://sdm-lab.org/))*
+> *Powered by AMR · Canonical reference implementation of [IETF `draft-sholokhov-sdmlink-00`](https://datatracker.ietf.org/doc/draft-sholokhov-sdmlink/) · Official IANA registered service [`sdmlink` (`tcp`/`udp`)](https://www.iana.org/assignments/service-names-port-numbers) · [sdm-lab.org](https://sdm-lab.org/)*
 
 `sdm-ctl` replaces an entire stack of heavy Linux audio daemons (`mpd`, `upmpdcli`, `shairport-sync`, `nqptp`, `avahi-daemon`, `squeezelite`) with a **single ~8 MB static Go binary (~3.7 MB RSS at runtime)** talking directly to Linux ALSA hardware via raw kernel ioctls and zero-copy `MMAP_INTERLEAVED` DMA rings.
 
