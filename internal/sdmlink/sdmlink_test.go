@@ -936,3 +936,198 @@ func TestSDMLinkDoPSilenceChunkAndFastSameTrackSDMR(t *testing.T) {
 		t.Fatalf("post-SDMR 352.8k stream payload mismatch: got %d bytes, want %d", len(fastBackend.lastStream), len(newPayload))
 	}
 }
+
+func TestReusablePipeReaderLateCloseDoesNotAbortNewSegment(t *testing.T) {
+	rp := newSDMRingPipe(64 * 1024)
+
+	// 1. After io.EOF: oldReader.Read() returns io.EOF -> new segment claims rp -> late oldReader.Close() MUST NOT abort rp!
+	if !rp.TryClaimReusable() {
+		t.Fatal("initial TryClaimReusable failed")
+	}
+	oldReader1 := newReusablePipeReader(rp)
+	rp.CloseEOF()
+	var sinkBuf [64]byte
+	if _, err := oldReader1.Read(sinkBuf[:]); err != io.EOF {
+		t.Fatalf("expected io.EOF from oldReader1, got %v", err)
+	}
+	if !rp.TryClaimReusable() {
+		t.Fatal("expected new segment TryClaimReusable to succeed after oldReader1 hit EOF")
+	}
+	newReader1 := newReusablePipeReader(rp)
+
+	// Simulate p.stopStreamKeepWarm() calling closer.Close() on stale oldReader1:
+	if err := oldReader1.Close(); err != nil {
+		t.Fatalf("oldReader1.Close returned error: %v", err)
+	}
+	payload1 := bytes.Repeat([]byte{0x5A}, 1024)
+	if _, err := rp.Write(payload1); err != nil {
+		t.Fatalf("new segment rp.Write failed with %v after late oldReader1.Close()", err)
+	}
+	got1 := make([]byte, len(payload1))
+	if _, err := io.ReadFull(newReader1, got1); err != nil || !bytes.Equal(got1, payload1) {
+		t.Fatalf("newReader1 failed after late oldReader1.Close(): err=%v", err)
+	}
+	_ = newReader1.Close()
+
+	// 2. After CloseAbort (same-track SDMR): oldReader.Read() returns io.ErrClosedPipe -> new segment claims rp ->
+	// late oldReader.Close() and stale oldReader.Read() MUST NOT abort or steal bytes from new segment!
+	if !rp.TryClaimReusable() {
+		t.Fatal("second TryClaimReusable failed")
+	}
+	oldReader2 := newReusablePipeReader(rp)
+	rp.CloseAbort()
+	if _, err := oldReader2.Read(sinkBuf[:]); err != io.ErrClosedPipe {
+		t.Fatalf("expected io.ErrClosedPipe from oldReader2, got %v", err)
+	}
+	if !rp.TryClaimReusable() {
+		t.Fatal("expected new segment TryClaimReusable to succeed after oldReader2 hit ErrClosedPipe")
+	}
+	newReader2 := newReusablePipeReader(rp)
+
+	payload2 := bytes.Repeat([]byte{0xA5}, 2048)
+	if _, err := rp.Write(payload2); err != nil {
+		t.Fatalf("rp.Write failed: %v", err)
+	}
+	_ = oldReader2.Close()
+	if n, err := oldReader2.Read(sinkBuf[:]); n != 0 || err != io.ErrClosedPipe {
+		t.Fatalf("stale oldReader2.Read stole %d bytes (err=%v) from new segment", n, err)
+	}
+	if _, err := rp.Write(payload2); err != nil {
+		t.Fatalf("new segment rp.Write failed with %v after late oldReader2.Close()", err)
+	}
+	got2 := make([]byte, len(payload2)*2)
+	if _, err := io.ReadFull(newReader2, got2); err != nil {
+		t.Fatalf("newReader2 failed: %v", err)
+	}
+	_ = newReader2.Close()
+}
+
+type realPlayerSDMLinkBackend struct {
+	pl *player.Player
+}
+
+func (b *realPlayerSDMLinkBackend) SDMLinkAllowed() error { return nil }
+func (b *realPlayerSDMLinkBackend) StartSDMLinkStream(title, inputPath string, r io.Reader, alsaFmt uint32, channels, alsaRate int, isDSD bool) error {
+	return b.StartSDMLinkStreamWithDoP(title, inputPath, r, alsaFmt, channels, alsaRate, isDSD, false)
+}
+func (b *realPlayerSDMLinkBackend) StartSDMLinkStreamWithDoP(title, inputPath string, r io.Reader, alsaFmt uint32, channels, alsaRate int, isDSD, isDoP bool) error {
+	return b.pl.PlayRawFrameStreamWithDoP(player.PlayOptions{
+		CardIndex:    0,
+		DSDMode:      "native",
+		BufferPreset: player.BufferPresetBalanced,
+		IOMode:       player.IOModeRW,
+		DACFormats:   []string{"S32_LE", "S24_3LE", "DSD_U32_BE"},
+	}, "sdmlink", title, inputPath, r, alsaFmt, channels, alsaRate, isDSD, isDoP, nil)
+}
+func (b *realPlayerSDMLinkBackend) StopSDMLinkStream() {
+	b.pl.StopSourceKeepWarm("sdmlink")
+}
+func (b *realPlayerSDMLinkBackend) SDMLinkBufferFillPermille() (uint16, bool) { return 550, false }
+
+func TestSameTrackSDMRWithRealPlayerNeverDropsConnectionAndSDMHCapsPipe(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// 1. End-to-end Server + real player.Player (stopStreamKeepWarm -> activeCloser.Close race):
+	// Rapidly toggle same-track SDMR 768 kHz <-> 705.6 kHz across reusablePipe without dropping TCP!
+	pl := player.New(logger)
+	pl.SetClockHold(2 * time.Second)
+	defer pl.Stop()
+
+	srv := NewServer("127.0.0.1:0", &realPlayerSDMLinkBackend{pl: pl}, logger)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := srv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	conn, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(srv.Port()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	rates := []uint32{768000, 705600, 768000, 705600}
+	frameChunk := make([]byte, 1344)
+	for i, rate := range rates {
+		if i > 0 {
+			if err := WriteControlPacket(conn, 99, CtrlMagicReconfig); err != nil {
+				t.Fatalf("step %d write SDMR: %v", i, err)
+			}
+		}
+		if err := WriteSessionHeader(conn, SessionHeader{
+			Version:      ProtoVersion,
+			Flags:        0,
+			Format:       WireFmtS32LE,
+			Channels:     2,
+			SampleRate:   rate,
+			PeriodFrames: 168,
+			StreamName:   "same-track-cross-grid",
+		}); err != nil {
+			t.Fatalf("step %d write hdr: %v", i, err)
+		}
+		if ack, err := ReadAck(conn); err != nil || (ack.StatusFlags&AckOK) == 0 {
+			t.Fatalf("step %d handshake failed: %+v err=%v", i, ack, err)
+		}
+		for seq := uint32(1); seq <= 8; seq++ {
+			if err := WritePacket(conn, seq, frameChunk, false); err != nil {
+				t.Fatalf("step %d seq %d write failed (connection dropped!): %v", i, seq, err)
+			}
+			if _, err := ReadAck(conn); err != nil {
+				t.Fatalf("step %d seq %d ack failed (connection dropped!): %v", i, seq, err)
+			}
+		}
+	}
+	_ = WriteControlPacket(conn, 100, CtrlMagicEOS)
+
+	// 2. Fix 5: Verify SDMH Clock-Hold does not flood 4 MiB sdmRingPipe beyond ~175 ms ceiling when ALSA fill < 700‰:
+	stalled := &stalledHoldFillBackend{}
+	holdSrv := NewServer("127.0.0.1:0", stalled, logger)
+	if err := holdSrv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	hConn, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(holdSrv.Port()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hConn.Close()
+
+	if err := WriteSessionHeader(hConn, SessionHeader{
+		Version:      ProtoVersion,
+		Flags:        FlagClockHold,
+		Format:       WireFmtS32LE,
+		Channels:     2,
+		SampleRate:   768000,
+		PeriodFrames: 168,
+		ClockHoldMs:  1500,
+		StreamName:   "sdmh-ceiling-768k",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadAck(hConn); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteControlPacket(hConn, 1, CtrlMagicHold); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadAck(hConn); err != nil {
+		t.Fatal(err)
+	}
+	// Hold for 240 ms (24 ticks * 25 ms = 600 ms = ~3.68 MiB without ceiling; must cap at 7 * 153,600 = 1,075,200 B):
+	time.Sleep(240 * time.Millisecond)
+	buffered := holdSrv.reusablePipe.BufferedBytes()
+	silChunkLen := len(makeSilenceChunk(8, 2, 768000, false, false))
+	maxAllowed := silChunkLen * 8
+	if buffered == 0 || buffered > maxAllowed {
+		t.Fatalf("SDMH pipe buffer = %d bytes, want > 0 and <= %d bytes (7 chunks = %d)", buffered, maxAllowed, silChunkLen*7)
+	}
+	_ = WriteControlPacket(hConn, 2, CtrlMagicEOS)
+}
+
+type stalledHoldFillBackend struct{}
+
+func (b *stalledHoldFillBackend) SDMLinkAllowed() error { return nil }
+func (b *stalledHoldFillBackend) StartSDMLinkStream(_, _ string, _ io.Reader, _ uint32, _, _ int, _ bool) error {
+	return nil // reader intentionally stalled while reporting ALSA fill = 550‰ (< 700‰)
+}
+func (b *stalledHoldFillBackend) StopSDMLinkStream()                        {}
+func (b *stalledHoldFillBackend) SDMLinkBufferFillPermille() (uint16, bool) { return 550, false }

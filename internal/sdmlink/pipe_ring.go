@@ -22,6 +22,7 @@ type sdmRingPipe struct {
 	rPos     int
 	wPos     int
 	count    int
+	gen      uint64
 	eof      bool
 	aborted  bool
 }
@@ -76,14 +77,21 @@ func (p *sdmRingPipe) Write(src []byte) (int, error) {
 }
 
 func (p *sdmRingPipe) Read(dst []byte) (int, error) {
+	return p.readGen(0, dst)
+}
+
+func (p *sdmRingPipe) readGen(wantGen uint64, dst []byte) (int, error) {
 	if len(dst) == 0 {
 		return 0, nil
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	for p.count == 0 && !p.eof && !p.aborted {
+	for p.count == 0 && !p.eof && !p.aborted && (wantGen == 0 || p.gen == wantGen) {
 		p.notEmpty.Wait()
+	}
+	if wantGen != 0 && p.gen != wantGen {
+		return 0, io.ErrClosedPipe
 	}
 	if p.aborted {
 		return 0, io.ErrClosedPipe
@@ -141,6 +149,18 @@ func (p *sdmRingPipe) CloseAbort() {
 	p.mu.Unlock()
 }
 
+func (p *sdmRingPipe) closeAbortGen(wantGen uint64) {
+	p.mu.Lock()
+	if wantGen == 0 || p.gen == wantGen {
+		p.aborted = true
+		p.eof = true
+		p.count = 0
+		p.notEmpty.Broadcast()
+		p.notFull.Broadcast()
+	}
+	p.mu.Unlock()
+}
+
 // TryClaimReusable claims and resets a pre-allocated sdmRingPipe if its previous reader has exited,
 // avoiding 4 MiB heap allocations across track transitions!
 func (p *sdmRingPipe) TryClaimReusable() bool {
@@ -148,6 +168,10 @@ func (p *sdmRingPipe) TryClaimReusable() bool {
 		return false
 	}
 	p.mu.Lock()
+	p.gen++
+	if p.gen == 0 {
+		p.gen = 1
+	}
 	p.rPos = 0
 	p.wPos = 0
 	p.count = 0
@@ -162,29 +186,47 @@ func (p *sdmRingPipe) ReleaseReusable() {
 	p.inUse.Store(false)
 }
 
-type reusablePipeReader struct {
-	rp       *sdmRingPipe
-	released atomic.Bool
-}
-
-func (r *reusablePipeReader) releaseOnce() {
-	if r.released.CompareAndSwap(false, true) && r.rp != nil {
-		r.rp.ReleaseReusable()
+func (p *sdmRingPipe) releaseReusableGen(wantGen uint64) {
+	p.mu.Lock()
+	same := wantGen == 0 || p.gen == wantGen
+	p.mu.Unlock()
+	if same {
+		p.inUse.Store(false)
 	}
 }
 
+type reusablePipeReader struct {
+	rp       *sdmRingPipe
+	gen      uint64
+	released atomic.Bool
+}
+
+func newReusablePipeReader(rp *sdmRingPipe) *reusablePipeReader {
+	rp.mu.Lock()
+	g := rp.gen
+	rp.mu.Unlock()
+	return &reusablePipeReader{rp: rp, gen: g}
+}
+
 func (r *reusablePipeReader) Read(dst []byte) (int, error) {
-	n, err := r.rp.Read(dst)
+	if r.released.Load() || r.rp == nil {
+		return 0, io.ErrClosedPipe
+	}
+	n, err := r.rp.readGen(r.gen, dst)
 	if err != nil {
-		r.releaseOnce()
+		if r.released.CompareAndSwap(false, true) {
+			r.rp.releaseReusableGen(r.gen)
+		}
 	}
 	return n, err
 }
 
 func (r *reusablePipeReader) Close() error {
-	err := r.rp.Close()
-	r.releaseOnce()
-	return err
+	if r.released.CompareAndSwap(false, true) && r.rp != nil {
+		r.rp.closeAbortGen(r.gen)
+		r.rp.releaseReusableGen(r.gen)
+	}
+	return nil
 }
 
 // BufferedBytes returns the number of unread audio bytes currently queued in the pipe.

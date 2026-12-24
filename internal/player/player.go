@@ -746,6 +746,10 @@ func (p *Player) StopSourceKeepWarm(sourceTag string) {
 func (p *Player) Stop() {
 	p.stopStream(false)
 	p.CloseWarmSink()
+	p.warmMu.Lock()
+	p.lastHWOutMode = ""
+	p.lastHWRate = 0
+	p.warmMu.Unlock()
 	p.flushHardwareGateIdle()
 }
 

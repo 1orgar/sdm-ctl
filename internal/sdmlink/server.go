@@ -517,7 +517,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			}
 			var reader io.Reader = rp
 			if isReusable {
-				reader = &reusablePipeReader{rp: rp}
+				reader = newReusablePipeReader(rp)
 			}
 			var startErr error
 			if dopStarter, ok := s.backend.(DoPStreamStarter); ok {
@@ -669,9 +669,11 @@ func (s *Server) serveTCPSegment(
 				return nextHdr, true
 
 			case CtrlMagicHold:
-				// Clock-Hold loop: feed clickless 0x69/0x00 silence every 10ms until next TCP frame arrives or holdMs expires.
+				// Clock-Hold loop: feed clickless 0x69/0x05·FA/0x00 silence every 10ms (capped at ~175ms in sdmRingPipe)
+				// until next TCP frame arrives or holdMs expires.
 				s.setClockHoldState(conn, true)
 				_ = WriteAck(conn, AckPacket{AckSeq: ph.Seq, StatusFlags: AckOK})
+				maxPipeHoldBytes := len(silenceChunk) * 7 // ~175ms ceiling in sdmRingPipe
 				deadline := time.Now().Add(time.Duration(holdMs) * time.Millisecond)
 				for time.Now().Before(deadline) {
 					_ = conn.SetReadDeadline(time.Now().Add(10 * time.Millisecond))
@@ -685,8 +687,11 @@ func (s *Server) serveTCPSegment(
 					if !errors.As(peekErr, &ne) || !ne.Timeout() {
 						return SessionHeader{}, false
 					}
-					if _, wErr := pw.Write(silenceChunk); wErr != nil {
-						return SessionHeader{}, false
+					fill, _ := s.backend.SDMLinkBufferFillPermille()
+					if fill < 700 && pw.BufferedBytes() < maxPipeHoldBytes {
+						if _, wErr := pw.Write(silenceChunk); wErr != nil {
+							return SessionHeader{}, false
+						}
 					}
 				}
 				if time.Now().After(deadline) {
@@ -1081,10 +1086,12 @@ func (s *Server) serveUDPIsoSegment(
 				} else if now.Sub(lastHoldWrite) >= 10*time.Millisecond {
 					fill, _ := s.backend.SDMLinkBufferFillPermille()
 					maxFill := uint16(700)
+					maxPipeHoldBytes := len(silenceChunk) * 7 // ~175ms ceiling in sdmRingPipe
 					if !isExplicitHold {
 						maxFill = 150
+						maxPipeHoldBytes = len(silenceChunk) * 2
 					}
-					if fill < maxFill {
+					if fill < maxFill && pw.BufferedBytes() < maxPipeHoldBytes {
 						if _, err := pw.Write(silenceChunk); err != nil {
 							return SessionHeader{}, false
 						}
