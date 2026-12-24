@@ -78,6 +78,29 @@ body {
   text-transform: uppercase;
 }
 
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.meta-pill {
+  font-size: 0.72rem;
+  color: var(--muted);
+  background: var(--inset);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 2px 8px;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+
+.meta-version {
+  color: var(--cyan);
+  border-color: rgba(110, 196, 219, 0.35);
+}
+
 .conn-status {
   display: flex;
   align-items: center;
@@ -367,6 +390,44 @@ body {
   color: var(--muted);
   text-transform: uppercase;
   letter-spacing: 0.08em;
+}
+
+.card-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.unit-toggle {
+  display: inline-flex;
+  background: var(--inset);
+  border: 1px solid var(--border-hi);
+  border-radius: 5px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.unit-btn {
+  background: transparent;
+  color: var(--muted);
+  border: none;
+  border-radius: 3px;
+  padding: 2px 7px;
+  font-size: 0.65rem;
+  font-weight: 700;
+  font-family: inherit;
+  letter-spacing: 0.06em;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.unit-btn:hover {
+  color: var(--text);
+}
+
+.unit-btn.active {
+  background: rgba(100, 194, 151, 0.16);
+  color: var(--green);
 }
 
 /* SIGNAL PIPELINE (4 Sources -> Exclusive Lock -> USB DAC) */
@@ -918,8 +979,17 @@ input[type="url"]:focus, select:focus {
   letter-spacing: 0.08em;
 }
 
-.powered-by { color: var(--muted); letter-spacing: 0.14em; }
+.powered-by {
+  color: var(--muted);
+  letter-spacing: 0.14em;
+  text-decoration: none;
+  transition: color 0.15s ease, text-shadow 0.15s ease;
+}
 .powered-by strong { color: var(--cyan); font-weight: 800; }
+.powered-by:hover {
+  color: var(--text);
+  text-shadow: 0 0 10px rgba(110, 196, 219, 0.35);
+}
 
 /* TOAST */
 .toast {

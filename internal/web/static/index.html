@@ -10,9 +10,11 @@
   <header class="topbar">
     <div class="brand">
       <span class="oled-logo">SDM<span class="logo-sep">·</span>CTL</span>
+      <span id="app-version" class="meta-pill meta-version mono">v—</span>
       <span class="subtitle">Audio Transport &amp; SDM Testbench · Zero-Daemon</span>
     </div>
     <div class="topbar-right">
+      <span id="app-uptime" class="meta-pill mono" title="Аптайм сервиса sdm-ctl">UP 00:00:00</span>
       <div class="conn-status">
         <span id="sse-dot" class="led led-off"></span>
         <span id="sse-label" class="mono">OFFLINE</span>
@@ -182,8 +184,14 @@
 
     <section class="card">
       <div class="card-header">
-        <h2>Джиттер буфера (Δ Frames) — Real-Time</h2>
-        <span id="jitter-now" class="mono accent-green">0 fr</span>
+        <h2 id="jitter-card-title">Джиттер буфера (Δ Frames) — Real-Time</h2>
+        <div class="card-header-right">
+          <div class="unit-toggle mono" role="group" aria-label="Единицы графика джиттера">
+            <button id="btn-jitter-frames" class="unit-btn active" type="button" data-unit="frames">ФРЕЙМЫ</button>
+            <button id="btn-jitter-ms" class="unit-btn" type="button" data-unit="ms">МС</button>
+          </div>
+          <span id="jitter-now" class="mono accent-green">0 fr</span>
+        </div>
       </div>
 
       <div class="chart-frame">
@@ -549,7 +557,7 @@
 
   <footer class="oled-footer">
     <span class="footer-meta mono">BIT-PERFECT ALSA DIRECT · RT AUTO-PIN · SDM-LINK · SLIMPROTO · ZERO-CDN UI</span>
-    <span class="powered-by mono">POWERED BY <strong>AMR</strong></span>
+    <a class="powered-by mono" href="https://sdm-lab.org" target="_blank" rel="noopener noreferrer">POWERED BY <strong>SDM-LAB</strong> ↗</a>
   </footer>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>

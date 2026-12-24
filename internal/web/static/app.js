@@ -1,5 +1,6 @@
 (() => {
   const RECENT_URLS_KEY = "sdm_ctl_recent_urls";
+  const JITTER_UNIT_KEY = "sdm_ctl_jitter_unit";
   const MAX_RECENT_URLS = 5;
   const HISTORY_LEN = 120; // 30s at 250ms
 
@@ -8,6 +9,8 @@
   const els = {
     sseDot: $("sse-dot"),
     sseLabel: $("sse-label"),
+    appVersion: $("app-version"),
+    appUptime: $("app-uptime"),
 
     // Hero OLED
     modePill: $("mode-pill"),
@@ -65,6 +68,9 @@
     alsaPeriod: $("alsa-period"),
     alsaDelay: $("alsa-delay"),
     alsaAvail: $("alsa-avail"),
+    jitterCardTitle: $("jitter-card-title"),
+    btnJitterFrames: $("btn-jitter-frames"),
+    btnJitterMs: $("btn-jitter-ms"),
     jitterNow: $("jitter-now"),
     jitterPeak: $("jitter-peak"),
 
@@ -149,7 +155,18 @@
   let toastTimer = null;
   let lastDacListKey = "";
   let prevDelay = null;
+  let prevRate = null;
+  let lastKnownAlsaRate = 0;
+  let lastAlsaDelay = 0;
+  let lastAlsaAvail = 0;
+  let lastJitterFr = 0;
+  let lastJitterMs = 0;
   let peakJitter = 0;
+  let peakJitterMs = 0;
+  let jitterUnit = "frames";
+  try {
+    if (localStorage.getItem(JITTER_UNIT_KEY) === "ms") jitterUnit = "ms";
+  } catch {}
   let currentBitPerfectLock = true;
   let currentMuted = false;
   let isDraggingVolume = false;
@@ -170,6 +187,23 @@
     const m = Math.floor(s / 60);
     const r = s % 60;
     return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+  }
+
+  function fmtUptime(totalSec) {
+    const s = Math.max(0, Math.floor(Number(totalSec) || 0));
+    const days = Math.floor(s / 86400);
+    const hrs = Math.floor((s % 86400) / 3600);
+    const mins = Math.floor((s % 3600) / 60);
+    const secs = s % 60;
+    const hms = `${String(hrs).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+    return days > 0 ? `${days}d ${hms}` : hms;
+  }
+
+  function fmtJitterMs(val, withPlus = false) {
+    const abs = Math.abs(Number(val) || 0);
+    const digits = abs === 0 ? "0.00" : (abs < 10 ? abs.toFixed(2) : abs.toFixed(1));
+    const sign = val > 0 ? (withPlus ? "+" : "") : (val < 0 ? "-" : "");
+    return `${sign}${digits} ms`;
   }
 
   function showToast(msg, isError = false) {
@@ -294,27 +328,86 @@
     }
   }
 
-  function pushTelemetryHistory(alsa, det) {
+  function updateJitterReadouts() {
+    const inMs = jitterUnit === "ms";
+    if (els.btnJitterFrames) els.btnJitterFrames.classList.toggle("active", !inMs);
+    if (els.btnJitterMs) els.btnJitterMs.classList.toggle("active", inMs);
+    if (els.jitterCardTitle) {
+      els.jitterCardTitle.textContent = inMs
+        ? "Джиттер буфера (Δ мс) — Real-Time"
+        : "Джиттер буфера (Δ Frames) — Real-Time";
+    }
+
+    if (inMs) {
+      els.jitterNow.textContent = fmtJitterMs(lastJitterMs, true);
+      els.jitterPeak.textContent = fmtJitterMs(peakJitterMs, false);
+      if (lastKnownAlsaRate > 0 && (lastAlsaDelay > 0 || lastAlsaAvail > 0)) {
+        els.alsaDelay.textContent = `${((lastAlsaDelay * 1000) / lastKnownAlsaRate).toFixed(1)} ms`;
+        els.alsaAvail.textContent = `${((lastAlsaAvail * 1000) / lastKnownAlsaRate).toFixed(1)} ms`;
+      } else {
+        els.alsaDelay.textContent = "0.0 ms";
+        els.alsaAvail.textContent = "0.0 ms";
+      }
+    } else {
+      const sign = lastJitterFr > 0 ? "+" : "";
+      els.jitterNow.textContent = `${sign}${lastJitterFr} fr`;
+      els.jitterPeak.textContent = `${peakJitter} fr`;
+      els.alsaDelay.textContent = String(lastAlsaDelay);
+      els.alsaAvail.textContent = String(lastAlsaAvail);
+    }
+
+    drawJitterChart();
+  }
+
+  function setJitterUnit(unit) {
+    jitterUnit = unit === "ms" ? "ms" : "frames";
+    try {
+      localStorage.setItem(JITTER_UNIT_KEY, jitterUnit);
+    } catch {}
+    updateJitterReadouts();
+  }
+
+  function pushTelemetryHistory(alsa, det, pl) {
     const st = alsa.state || "CLOSED";
     const pct = st === "CLOSED" ? 0 : Number(alsa.buffer_fill_pct || 0);
     bufHistory.push({ pct, xrun: st === "XRUN" });
     if (bufHistory.length > HISTORY_LEN) bufHistory.shift();
 
+    const curRate = Number(alsa.rate || (pl && pl.clock_hold_rate) || 0);
+    if (curRate > 0) {
+      lastKnownAlsaRate = curRate;
+    }
+
     let delta = 0;
-    if (st !== "CLOSED" && prevDelay !== null) {
+    if (st !== "CLOSED" && prevDelay !== null && (prevRate === null || curRate === prevRate)) {
       delta = (alsa.delay || 0) - prevDelay;
     }
     prevDelay = st === "CLOSED" ? null : (alsa.delay || 0);
+    prevRate = st === "CLOSED" ? null : curRate;
 
-    jitterHistory.push(delta);
+    const effRate = curRate || lastKnownAlsaRate;
+    const deltaMs = (st !== "CLOSED" && effRate > 0) ? (delta * 1000) / effRate : 0;
+
+    jitterHistory.push({ fr: delta, ms: deltaMs });
     if (jitterHistory.length > HISTORY_LEN) jitterHistory.shift();
 
     const latUs = (det && det.active) ? Number(det.last_jitter_us || 0) : 0;
     scopeHistory.push(latUs);
     if (scopeHistory.length > HISTORY_LEN) scopeHistory.shift();
 
+    lastJitterFr = delta;
+    lastJitterMs = deltaMs;
+    lastAlsaDelay = st === "CLOSED" ? 0 : Number(alsa.delay || 0);
+    lastAlsaAvail = st === "CLOSED" ? 0 : Number(alsa.avail || 0);
+
     if (Math.abs(delta) > peakJitter) peakJitter = Math.abs(delta);
-    if (st === "CLOSED") peakJitter = 0;
+    if (Math.abs(deltaMs) > peakJitterMs) peakJitterMs = Math.abs(deltaMs);
+    if (st === "CLOSED") {
+      peakJitter = 0;
+      peakJitterMs = 0;
+      lastJitterFr = 0;
+      lastJitterMs = 0;
+    }
 
     const activePcts = bufHistory.filter((p) => p.pct > 0).map((p) => p.pct);
     if (activePcts.length > 0) {
@@ -325,12 +418,8 @@
       els.bufMax.textContent = "—";
     }
 
-    const sign = delta > 0 ? "+" : "";
-    els.jitterNow.textContent = `${sign}${delta} fr`;
-    els.jitterPeak.textContent = `${peakJitter} fr`;
-
     drawBufferChart();
-    drawJitterChart();
+    updateJitterReadouts();
     drawScopeChart();
   }
 
@@ -429,6 +518,9 @@
     const { ctx, w, h } = prepareCanvas(els.chartJitter);
     ctx.clearRect(0, 0, w, h);
 
+    const inMs = jitterUnit === "ms";
+    const vals = jitterHistory.map((pt) => (typeof pt === "object" ? (inMs ? pt.ms : pt.fr) : pt));
+
     const midY = Math.round(h / 2) + 0.5;
     ctx.strokeStyle = "#18212c";
     ctx.lineWidth = 1;
@@ -445,22 +537,30 @@
     ctx.lineTo(w, midY);
     ctx.stroke();
 
-    const maxAbs = Math.max(2000, ...jitterHistory.map((v) => Math.abs(v))) * 1.15;
+    const minScale = inMs ? 1.0 : 512;
+    const maxAbs = Math.max(minScale, ...vals.map((v) => Math.abs(v))) * 1.15;
     ctx.fillStyle = "#5c6e80";
     ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillText(`+${Math.round(maxAbs)}`, 4, 11);
-    ctx.fillText("0", 4, midY - 3);
-    ctx.fillText(`-${Math.round(maxAbs)}`, 4, h - 3);
+    if (inMs) {
+      const lbl = maxAbs < 10 ? maxAbs.toFixed(2) : maxAbs.toFixed(1);
+      ctx.fillText(`+${lbl} ms`, 4, 11);
+      ctx.fillText("0 ms", 4, midY - 3);
+      ctx.fillText(`-${lbl} ms`, 4, h - 3);
+    } else {
+      ctx.fillText(`+${Math.round(maxAbs)} fr`, 4, 11);
+      ctx.fillText("0", 4, midY - 3);
+      ctx.fillText(`-${Math.round(maxAbs)} fr`, 4, h - 3);
+    }
 
-    if (jitterHistory.length < 2) return;
+    if (vals.length < 2) return;
     const stepX = w / (HISTORY_LEN - 1);
-    const offsetX = w - (jitterHistory.length - 1) * stepX;
+    const offsetX = w - (vals.length - 1) * stepX;
 
     ctx.save();
     ctx.strokeStyle = "#64c297";
     ctx.lineWidth = 1.7;
     ctx.beginPath();
-    jitterHistory.forEach((val, idx) => {
+    vals.forEach((val, idx) => {
       const x = offsetX + idx * stepX;
       const norm = Math.max(-1, Math.min(1, val / maxAbs));
       const y = midY - norm * (h * 0.44);
@@ -717,6 +817,18 @@
   }
 
   function renderStatus(s) {
+    if (els.appVersion) {
+      const rawVer = (s.version || "dev").trim();
+      els.appVersion.textContent = rawVer === "dev" || rawVer.startsWith("v") ? rawVer : `v${rawVer}`;
+    }
+    if (els.appUptime) {
+      const svcUp = fmtUptime(s.uptime_sec || 0);
+      els.appUptime.textContent = `UP ${svcUp}`;
+      els.appUptime.title = s.host_uptime_sec > 0
+        ? `Аптайм sdm-ctl: ${svcUp} · Аптайм ОС: ${fmtUptime(s.host_uptime_sec)}`
+        : `Аптайм sdm-ctl: ${svcUp}`;
+    }
+
     const alsa = s.alsa || {};
     const st = alsa.state || "CLOSED";
     const mode = classifyStreamMode(s);
@@ -840,8 +952,6 @@
     els.bufferFill.className = "buffer-fill" + (st === "RUNNING" && pct < 15 ? " low" : "");
     els.bufferPct.textContent = `${pct.toFixed(1)}%`;
     els.bufferFrames.textContent = `${alsa.delay || 0} / ${alsa.buffer_size || 0}`;
-    els.alsaDelay.textContent = String(alsa.delay || 0);
-    els.alsaAvail.textContent = String(alsa.avail || 0);
     els.alsaPeriod.textContent = String(alsa.period_size || 0);
 
     const xruns = Number(alsa.xrun_count || 0);
@@ -886,7 +996,7 @@
 
     renderDeterminism(s.determinism);
     renderApplianceAndUSB(s);
-    pushTelemetryHistory(alsa, s.determinism);
+    pushTelemetryHistory(alsa, s.determinism, pl);
   }
 
   function getRecentURLs() {
@@ -942,6 +1052,13 @@
   }
 
   // Event Handlers
+  if (els.btnJitterFrames) {
+    els.btnJitterFrames.addEventListener("click", () => setJitterUnit("frames"));
+  }
+  if (els.btnJitterMs) {
+    els.btnJitterMs.addEventListener("click", () => setJitterUnit("ms"));
+  }
+
   els.btnSlimSave.addEventListener("click", async () => {
     const server = els.slimServerInput.value.trim();
     try {
@@ -1116,7 +1233,9 @@
       jitterHistory.length = 0;
       scopeHistory.length = 0;
       prevDelay = null;
+      prevRate = null;
       peakJitter = 0;
+      peakJitterMs = 0;
       showToast(`Активный ЦАП: ${res.dac ? res.dac.name : cardID}`);
     } catch (err) {
       showToast(`Ошибка выбора ЦАП: ${err.message}`, true);
@@ -1259,6 +1378,7 @@
     drawScopeChart();
   });
 
+  updateJitterReadouts();
   renderRecentURLs();
   fetch("/api/v1/status")
     .then((r) => r.json())

@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -41,6 +44,9 @@ const (
 // and streamed via GET /api/v1/ws/telemetry.
 type SystemStatus struct {
 	Timestamp       time.Time               `json:"timestamp"`
+	Version         string                  `json:"version"`
+	UptimeSec       int64                   `json:"uptime_sec"`
+	HostUptimeSec   int64                   `json:"host_uptime_sec,omitempty"`
 	DAC             *alsa.CardInfo          `json:"dac"`
 	AvailableDACs   []alsa.CardInfo         `json:"available_dacs"`
 	InputMode       string                  `json:"input_mode"` // "auto", "upnp", "slimproto", "airplay", "sdmlink"
@@ -92,6 +98,7 @@ type ApplianceConfigPatch struct {
 type Service struct {
 	cfg        config.Config
 	logger     *slog.Logger
+	startedAt  time.Time
 	detector   *alsa.Detector
 	alsaRead   *alsa.TelemetryReader
 	stateStore *config.StateStore
@@ -123,7 +130,8 @@ type Service struct {
 	sdmLinkInfoFn    func() sdmlink.SessionInfo
 	sdmLinkDisconnFn func()
 
-	mu             sync.RWMutex
+	mu               sync.RWMutex
+	version          string
 	dacCapsChangedFn func(maxPCM, maxDSD int)
 	dac            *alsa.CardInfo
 	preferredDACID string
@@ -237,6 +245,8 @@ func NewService(
 	svc := &Service{
 		cfg:                cfg,
 		logger:             logger,
+		startedAt:          time.Now(),
+		version:            "dev",
 		detector:           detector,
 		alsaRead:           alsaRead,
 		stateStore:         stateStore,
@@ -279,6 +289,17 @@ func NewService(
 // Scope returns the kernel/USB determinism microscope tracker.
 func (s *Service) Scope() *rt.DeterminismScope {
 	return s.scope
+}
+
+// SetVersion sets the build version reported in SystemStatus / Web UI.
+func (s *Service) SetVersion(v string) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		v = "dev"
+	}
+	s.mu.Lock()
+	s.version = v
+	s.mu.Unlock()
 }
 
 // LMSServer returns the effective configured Music Assistant / LMS server address (empty = auto UDP discovery).
@@ -1205,6 +1226,7 @@ func (s *Service) ResetXRun() {
 // Status returns a complete snapshot of DAC, DSD mode, ALSA engine config, mixer, all transports, RT scope, USB health, and Purist Appliance state.
 func (s *Service) Status(_ context.Context) SystemStatus {
 	s.mu.RLock()
+	ver := s.version
 	dac := s.dac
 	available := append([]alsa.CardInfo(nil), s.availableDACs...)
 	inputMode := s.inputMode
@@ -1298,8 +1320,16 @@ func (s *Service) Status(_ context.Context) SystemStatus {
 	activeSource := inferActiveSource(plStatus, alsaTelemetry)
 	inputPath, outputPath := buildUnifiedSignalPaths(activeSource, inputMode, plStatus, airplayMeta, sdmInfo, alsaTelemetry)
 
+	uptimeSec := int64(time.Since(s.startedAt).Seconds())
+	if uptimeSec < 0 {
+		uptimeSec = 0
+	}
+
 	return SystemStatus{
 		Timestamp:       time.Now().UTC(),
+		Version:         ver,
+		UptimeSec:       uptimeSec,
+		HostUptimeSec:   readHostUptimeSec(),
 		DAC:             dac,
 		AvailableDACs:   available,
 		InputMode:       inputMode,
@@ -1542,4 +1572,20 @@ func buildUnifiedSignalPaths(
 		}
 		return inPath, "ALSA IDLE · нет сигнала"
 	}
+}
+
+func readHostUptimeSec() int64 {
+	raw, err := os.ReadFile("/proc/uptime")
+	if err != nil {
+		return 0
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) == 0 {
+		return 0
+	}
+	v, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil || v <= 0 {
+		return 0
+	}
+	return int64(v)
 }

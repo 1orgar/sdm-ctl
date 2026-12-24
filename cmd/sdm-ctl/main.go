@@ -133,6 +133,7 @@ func main() {
 		stateStore,
 		directPlayer,
 	)
+	svc.SetVersion(version)
 
 	// Mandatory process-wide CPU housekeeping confinement + mlockall (H9) + Ethernet/USB IRQ core isolation.
 	if !cfg.DryRun {
