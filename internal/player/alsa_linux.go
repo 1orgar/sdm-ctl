@@ -13,12 +13,13 @@ import (
 
 // SinkConfig describes hardware stream parameters requested for the ALSA PCM device.
 type SinkConfig struct {
-	CardIndex    int
-	Format       uint32 // FmtDSDU32BE, FmtS32LE, etc.
-	Channels     int
-	Rate         int    // ALSA frame rate (e.g. 705600 for DSD512, 44100 for CD PCM)
-	BufferPreset string // "low", "balanced", "safe"
-	IOMode       string // "rw", "mmap"
+	CardIndex      int
+	Format         uint32 // FmtDSDU32BE, FmtS32LE, etc.
+	Channels       int
+	Rate           int    // ALSA frame rate (e.g. 705600 for DSD512, 44100 for CD PCM)
+	BufferPreset   string // "low", "balanced", "safe"
+	IOMode         string // "rw", "mmap"
+	ImmediateStart bool   // start USB ISO URBs on the very first period (used by UAC2 hardware primer)
 }
 
 // AudioSink is a direct hardware PCM/DSD output stream.
@@ -149,11 +150,15 @@ func openALSASinkWithAccess(cfg SinkConfig, accessMode uint32, modeLabel string)
 	// Build a 50% pre-start DMA cushion (clamped to <= 120 ms max start delay on oversized driver buffers)
 	// so real-time 1.000x live modulators (AMR DSD128-DSD512) never ride on the razor's edge of 1 period!
 	startFrames := uframes(actualBuf / 2)
-	if maxStart := uframes((int64(cfg.Rate) * 120) / 1000); maxStart > uframes(actualPeriod*2) && startFrames > maxStart {
-		startFrames = maxStart
-	}
-	if minStart := uframes(actualPeriod * 2); minStart <= uframes(actualBuf) && startFrames < minStart {
-		startFrames = minStart
+	if cfg.ImmediateStart {
+		startFrames = uframes(actualPeriod)
+	} else {
+		if maxStart := uframes((int64(cfg.Rate) * 120) / 1000); maxStart > uframes(actualPeriod*2) && startFrames > maxStart {
+			startFrames = maxStart
+		}
+		if minStart := uframes(actualPeriod * 2); minStart <= uframes(actualBuf) && startFrames < minStart {
+			startFrames = minStart
+		}
 	}
 	if startFrames == 0 || startFrames > uframes(actualBuf) {
 		startFrames = uframes(actualPeriod)

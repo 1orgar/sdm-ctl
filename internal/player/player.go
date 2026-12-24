@@ -451,6 +451,19 @@ func (p *Player) PlayRawFrameStream(
 	isDSD bool,
 	onEnd func(error),
 ) error {
+	return p.PlayRawFrameStreamWithDoP(opts, sourceTag, title, inputPath, r, reqFmt, channels, alsaRate, isDSD, false, onEnd)
+}
+
+// PlayRawFrameStreamWithDoP streams pre-formatted raw PCM, DoP (S32_LE), or Native DSD frames directly to ALSA.
+func (p *Player) PlayRawFrameStreamWithDoP(
+	opts PlayOptions,
+	sourceTag, title, inputPath string,
+	r io.Reader,
+	reqFmt uint32,
+	channels, alsaRate int,
+	isDSD, isDoP bool,
+	onEnd func(error),
+) error {
 	p.stopStreamKeepWarm()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -474,6 +487,7 @@ func (p *Player) PlayRawFrameStream(
 	p.loadedURI = ""
 	p.loadedTitle = title
 	p.streamKind = strings.ToUpper(sourceTag)
+	p.isDoPInput = isDoP
 	p.inputPath = inputPath
 	p.paused = false
 	p.elapsed = 0
@@ -482,7 +496,7 @@ func (p *Player) PlayRawFrameStream(
 	p.mu.Unlock()
 
 	p.dispatchAudioJob(func() {
-		p.playRawFrameLoop(ctx, done, opts, inputPath, r, reqFmt, channels, alsaRate, isDSD, onEnd)
+		p.playRawFrameLoop(ctx, done, opts, inputPath, r, reqFmt, channels, alsaRate, isDSD, isDoP, onEnd)
 	})
 	return nil
 }
@@ -1395,7 +1409,7 @@ func (p *Player) playRawFrameLoop(
 	r io.Reader,
 	reqFmt uint32,
 	channels, alsaRate int,
-	isDSD bool,
+	isDSD, isDoP bool,
 	onEnd func(error),
 ) {
 	defer close(done)
@@ -1447,6 +1461,8 @@ func (p *Player) playRawFrameLoop(
 	outMode := "pcm"
 	if isDSD {
 		outMode = "native"
+	} else if isDoP && reqFmt == FmtS32LE {
+		outMode = "dop"
 	}
 	sink, _, openErr := p.acquireOrOpenSink(opts, candidates, outMode, channels, alsaRate)
 	if sink == nil {
@@ -1468,6 +1484,8 @@ func (p *Player) playRawFrameLoop(
 	outLabel := fmt.Sprintf("PCM Direct · %s (%s)", FormatName(sink.Format()), khz)
 	if isDSD {
 		outLabel = fmt.Sprintf("Native %s · %s (%s/fr)", dsdRateTag(alsaRate*32), FormatName(sink.Format()), khz)
+	} else if outMode == "dop" {
+		outLabel = fmt.Sprintf("DoP %s · %s (%s)", dsdRateTag(alsaRate*16), FormatName(sink.Format()), khz)
 	}
 
 	p.mu.Lock()

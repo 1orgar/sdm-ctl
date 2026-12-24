@@ -716,3 +716,223 @@ func TestReusablePipeReturnedAfterReaderErrorClose(t *testing.T) {
 	}
 	srv.reusablePipe.ReleaseReusable()
 }
+
+type dopAndSlowPipeBackend struct {
+	mu         sync.Mutex
+	opens      int
+	gotRates   []int
+	gotDoP     []bool
+	holdFirst  bool
+	unblock1st chan struct{}
+	lastStream []byte
+	lastDone   chan struct{}
+}
+
+func (b *dopAndSlowPipeBackend) SDMLinkAllowed() error { return nil }
+func (b *dopAndSlowPipeBackend) StartSDMLinkStream(title, inputPath string, r io.Reader, alsaFmt uint32, channels, alsaRate int, isDSD bool) error {
+	return b.StartSDMLinkStreamWithDoP(title, inputPath, r, alsaFmt, channels, alsaRate, isDSD, false)
+}
+func (b *dopAndSlowPipeBackend) StartSDMLinkStreamWithDoP(_, _ string, r io.Reader, _ uint32, _, alsaRate int, _, isDoP bool) error {
+	b.mu.Lock()
+	b.opens++
+	openIdx := b.opens
+	hold := b.holdFirst && openIdx == 1
+	unblock := b.unblock1st
+	lastDone := b.lastDone
+	b.gotRates = append(b.gotRates, alsaRate)
+	b.gotDoP = append(b.gotDoP, isDoP)
+	b.mu.Unlock()
+
+	go func() {
+		if hold {
+			// Simulate real-time ALSA consumption where ~1 MiB of old-rate audio is still unread in sdmRingPipe!
+			<-unblock
+		}
+		data, _ := io.ReadAll(r)
+		b.mu.Lock()
+		b.lastStream = data
+		b.mu.Unlock()
+		if !hold && lastDone != nil {
+			select {
+			case <-lastDone:
+			default:
+				close(lastDone)
+			}
+		}
+	}()
+	return nil
+}
+func (b *dopAndSlowPipeBackend) StopSDMLinkStream()                        {}
+func (b *dopAndSlowPipeBackend) SDMLinkBufferFillPermille() (uint16, bool) { return 300, false }
+
+func TestSDMLinkDoPSilenceChunkAndFastSameTrackSDMR(t *testing.T) {
+	// 1. Verify makeSilenceChunk produces even frame count and strict 0x05696900 / 0xFA696900 DoP markers:
+	sil := makeSilenceChunk(8, 2, 352800, false, true)
+	if len(sil) == 0 || len(sil)%16 != 0 {
+		t.Fatalf("expected non-empty even stereo S32_LE DoP silence chunk (divisible by 16), got %d bytes", len(sil))
+	}
+	frames := len(sil) / 8
+	for f := 0; f < frames; f++ {
+		wantMarker := byte(0x05)
+		if f&1 == 1 {
+			wantMarker = 0xFA
+		}
+		for ch := 0; ch < 2; ch++ {
+			off := (f*2 + ch) * 4
+			if sil[off+0] != 0x00 || sil[off+1] != 0x69 || sil[off+2] != 0x69 || sil[off+3] != wantMarker {
+				t.Fatalf("frame %d ch %d: unexpected DoP silence word % x (want 00 69 69 %02x)",
+					f, ch, sil[off:off+4], wantMarker)
+			}
+		}
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// 2. Verify FlagDoP propagates to DoPStreamStarter and emits DoP silence during SDMH Clock-Hold:
+	dopBackend := &dopAndSlowPipeBackend{lastDone: make(chan struct{})}
+	dopSrv := NewServer("127.0.0.1:0", dopBackend, logger)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := dopSrv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	dopConn, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(dopSrv.Port()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dopConn.Close()
+
+	if err := WriteSessionHeader(dopConn, SessionHeader{
+		Version:      ProtoVersion,
+		Flags:        FlagDoP | FlagClockHold,
+		Format:       WireFmtS32LE,
+		Channels:     2,
+		SampleRate:   352800,
+		PeriodFrames: 168,
+		ClockHoldMs:  400,
+		StreamName:   "dop-hold-track",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ack, err := ReadAck(dopConn); err != nil || (ack.StatusFlags&AckOK) == 0 {
+		t.Fatalf("DoP handshake failed: %+v err=%v", ack, err)
+	}
+	if err := WriteControlPacket(dopConn, 1, CtrlMagicHold); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadAck(dopConn); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(35 * time.Millisecond)
+	if err := WriteControlPacket(dopConn, 2, CtrlMagicEOS); err != nil {
+		t.Fatal(err)
+	}
+	<-dopBackend.lastDone
+
+	dopBackend.mu.Lock()
+	if len(dopBackend.gotDoP) != 1 || !dopBackend.gotDoP[0] {
+		dopBackend.mu.Unlock()
+		t.Fatalf("expected DoPStreamStarter called with isDoP=true, got %v", dopBackend.gotDoP)
+	}
+	holdBytes := dopBackend.lastStream
+	dopBackend.mu.Unlock()
+	if len(holdBytes) < 16 || holdBytes[3] != 0x05 || holdBytes[11] != 0xFA {
+		t.Fatalf("expected alternating 0x05/0xFA DoP Clock-Hold silence, got len=%d head=% x", len(holdBytes), holdBytes[:min(16, len(holdBytes))])
+	}
+
+	// 3. Verify live same-track SDMR (176.4 kHz -> 352.8 kHz on same StreamName) aborts 1 MiB queued pipe in < 150 ms:
+	fastBackend := &dopAndSlowPipeBackend{
+		holdFirst:  true,
+		unblock1st: make(chan struct{}),
+		lastDone:   make(chan struct{}),
+	}
+	defer close(fastBackend.unblock1st)
+
+	fastSrv := NewServer("127.0.0.1:0", fastBackend, logger)
+	if err := fastSrv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	ctrlConn, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(fastSrv.Port()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrlConn.Close()
+
+	// Segment 1: 176,400 Hz HQ NOS on "live-hq-nos", queue 1 MiB into the 4 MiB sdmRingPipe (reader stalled):
+	if err := WriteSessionHeader(ctrlConn, SessionHeader{
+		Version:      ProtoVersion,
+		Flags:        0,
+		Format:       WireFmtS32LE,
+		Channels:     2,
+		SampleRate:   176400,
+		PeriodFrames: 1024,
+		StreamName:   "live-hq-nos",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadAck(ctrlConn); err != nil {
+		t.Fatal(err)
+	}
+
+	chunk64K := bytes.Repeat([]byte{0x11}, 64*1024)
+	for seq := uint32(1); seq <= 16; seq++ { // 16 * 64 KiB = 1 MiB queued in sdmRingPipe!
+		if err := WritePacket(ctrlConn, seq, chunk64K, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadAck(ctrlConn); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Live DSP rate switch on the SAME StreamName ("live-hq-nos": 176,400 -> 352,800 Hz):
+	tSwitch := time.Now()
+	if err := WriteControlPacket(ctrlConn, 17, CtrlMagicReconfig); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteSessionHeader(ctrlConn, SessionHeader{
+		Version:      ProtoVersion,
+		Flags:        0,
+		Format:       WireFmtS32LE,
+		Channels:     2,
+		SampleRate:   352800,
+		PeriodFrames: 1024,
+		StreamName:   "live-hq-nos",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ack2, err := ReadAck(ctrlConn); err != nil || (ack2.StatusFlags&AckOK) == 0 {
+		t.Fatalf("same-track SDMR handshake failed: %+v err=%v", ack2, err)
+	}
+	switchDur := time.Since(tSwitch)
+	if switchDur >= 150*time.Millisecond {
+		t.Fatalf("same-track SDMR waited %v on 1 MiB stale buffer (want < 150ms instant abort)", switchDur)
+	}
+
+	newPayload := bytes.Repeat([]byte{0x22}, 4096)
+	if err := WritePacket(ctrlConn, 1, newPayload, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadAck(ctrlConn); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteControlPacket(ctrlConn, 2, CtrlMagicEOS); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-fastBackend.lastDone:
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for 352.8k post-SDMR segment")
+	}
+
+	fastBackend.mu.Lock()
+	defer fastBackend.mu.Unlock()
+	if len(fastBackend.gotRates) != 2 || fastBackend.gotRates[0] != 176400 || fastBackend.gotRates[1] != 352800 {
+		t.Fatalf("unexpected rates across same-track SDMR: %v", fastBackend.gotRates)
+	}
+	if !bytes.Equal(fastBackend.lastStream, newPayload) {
+		t.Fatalf("post-SDMR 352.8k stream payload mismatch: got %d bytes, want %d", len(fastBackend.lastStream), len(newPayload))
+	}
+}

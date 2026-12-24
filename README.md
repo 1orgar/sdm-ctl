@@ -110,22 +110,22 @@ make run-dev
 
 ```bash
 # Cross-compile static ARM64 binary & build .deb (NanoPi NEO3, Pi 4/5 64-bit)
-make deb VERSION=0.8.6
-# Output: dist/sdm-ctl_0.8.6_arm64.deb
+make deb VERSION=0.8.7
+# Output: dist/sdm-ctl_0.8.7_arm64.deb
 
 # Cross-compile static 32-bit ARMv7 binary & build armhf .deb (BeagleBone Black AM335x, Pi 2/3 32-bit, Allo Sparky)
-make deb-armv7 VERSION=0.8.6
-# Output: dist/sdm-ctl_0.8.6_armhf.deb
+make deb-armv7 VERSION=0.8.7
+# Output: dist/sdm-ctl_0.8.7_armhf.deb
 
 # Cross-compile static x86_64 binary & build amd64 .deb (Intel NUC / mini-PC NAA)
-make deb-amd64 VERSION=0.8.6
-# Output: dist/sdm-ctl_0.8.6_amd64.deb
+make deb-amd64 VERSION=0.8.7
+# Output: dist/sdm-ctl_0.8.7_amd64.deb
 ```
 
 Install on DietPi / Debian (`arm64`, `armhf`, or `amd64`):
 
 ```bash
-apt install ./sdm-ctl_0.8.6_arm64.deb   # or ./sdm-ctl_0.8.6_armhf.deb on 32-bit ARMv7
+apt install ./sdm-ctl_0.8.7_arm64.deb   # or ./sdm-ctl_0.8.7_armhf.deb on 32-bit ARMv7
 ```
 
 > **Note:** If you previously installed `shairport-sync`, `nqptp`, or `avahi-daemon`, you can safely purge them so ports `5000` and `5353` are exclusively handled by `sdm-ctl`:

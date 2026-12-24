@@ -10,12 +10,13 @@ import (
 
 // SinkConfig describes hardware stream parameters requested for the ALSA PCM device.
 type SinkConfig struct {
-	CardIndex    int
-	Format       uint32
-	Channels     int
-	Rate         int
-	BufferPreset string
-	IOMode       string
+	CardIndex      int
+	Format         uint32
+	Channels       int
+	Rate           int
+	BufferPreset   string
+	IOMode         string
+	ImmediateStart bool
 }
 
 // AudioSink is a direct hardware PCM/DSD output stream.

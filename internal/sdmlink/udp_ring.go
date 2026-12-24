@@ -38,6 +38,8 @@ type udpReorderRing struct {
 	prebufferPkt int
 	lastPktSize  int
 	isDSD        bool
+	isDoP        bool
+	channels     int
 
 	lastNackSeq uint32
 	lastNackAt  time.Time
@@ -67,6 +69,11 @@ func (r *udpReorderRing) Reset(isDSD bool, defaultChunkBytes int) {
 
 // ResetForStream reinitializes the ring with rate-adaptive prebuffering (~20 ms reorder headroom at DSD128-DSD512).
 func (r *udpReorderRing) ResetForStream(isDSD bool, defaultChunkBytes, sampleRate, frameBytes int) {
+	r.ResetForStreamMode(isDSD, false, 2, defaultChunkBytes, sampleRate, frameBytes)
+}
+
+// ResetForStreamMode reinitializes the ring for PCM, DoP (S32_LE), or Native DSD streams.
+func (r *udpReorderRing) ResetForStreamMode(isDSD, isDoP bool, channels, defaultChunkBytes, sampleRate, frameBytes int) {
 	if defaultChunkBytes <= 0 || defaultChunkBytes > MaxUDPPayload {
 		defaultChunkBytes = DefaultUDPPayload
 	}
@@ -88,6 +95,8 @@ func (r *udpReorderRing) ResetForStream(isDSD bool, defaultChunkBytes, sampleRat
 	r.prebufferPkt = prebuf
 	r.lastPktSize = defaultChunkBytes
 	r.isDSD = isDSD
+	r.isDoP = isDoP
+	r.channels = channels
 	r.lastNackSeq = 0
 	r.lastNackAt = time.Time{}
 	r.retransmitted = 0
@@ -275,8 +284,26 @@ func (r *udpReorderRing) PopBatch(dst []byte) (nBytes int, nackSeq uint32, nackC
 		if r.isDSD {
 			silByte = 0x69 // zero-DC DSD silence
 		}
-		for i := 0; i < fillBytes; i++ {
-			dst[i] = silByte
+		if r.isDoP && r.channels > 0 && fillBytes%(r.channels*8) == 0 {
+			frames := fillBytes / (r.channels * 4)
+			off := 0
+			for f := 0; f < frames; f++ {
+				marker := byte(0x05)
+				if f&1 == 1 {
+					marker = 0xFA
+				}
+				for ch := 0; ch < r.channels; ch++ {
+					dst[off+0] = 0x00
+					dst[off+1] = 0x69
+					dst[off+2] = 0x69
+					dst[off+3] = marker
+					off += 4
+				}
+			}
+		} else {
+			for i := 0; i < fillBytes; i++ {
+				dst[i] = silByte
+			}
 		}
 		r.substituted++
 		r.nextSeq++

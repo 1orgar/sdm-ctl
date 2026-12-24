@@ -34,6 +34,12 @@ type StreamCRCVerifier interface {
 	VerifySDMLinkStreamCRC(expectedCRC uint32, expectedBytes, substituted uint64) (dmaCRC uint32, matched bool)
 }
 
+// DoPStreamStarter is an optional Backend extension passing the explicit FlagDoP (0x02) mode
+// through to the ALSA Player so Clock-Hold & AltsetGuard emit alternating 0x05/0xFA DoP markers.
+type DoPStreamStarter interface {
+	StartSDMLinkStreamWithDoP(title, inputPath string, r io.Reader, alsaFmt uint32, channels, alsaRate int, isDSD, isDoP bool) error
+}
+
 // SessionInfo exposes live SDM-Link transport telemetry (Isochronous UDP, TCP, Clock-Hold & Gapless Reconfig).
 type SessionInfo struct {
 	Active         bool   `json:"active"`
@@ -67,6 +73,8 @@ type openALSAPipe struct {
 	channels   int
 	sampleRate uint32
 	isDSD      bool
+	isDoP      bool
+	streamName string
 }
 
 func (p *openALSAPipe) closeEOF() {
@@ -455,6 +463,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			return
 		}
 		isDSD := (curHdr.Flags&FlagDSD) != 0 || alsaFmt == player.FmtDSDU32BE || alsaFmt == player.FmtDSDU32LE
+		isDoP := !isDSD && (curHdr.Flags&FlagDoP) != 0 && alsaFmt == player.FmtS32LE
 		checkCRC := (curHdr.Flags & FlagCRC32) != 0
 		wantUDPIso := (curHdr.Flags & FlagUDPIso) != 0
 
@@ -476,6 +485,8 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		inputPath := fmt.Sprintf("SDM-Link [%s] · %s (%s)", tag, player.FormatName(alsaFmt), khz)
 		if isDSD {
 			inputPath = fmt.Sprintf("SDM-Link [%s] · Raw DSD %s (%s/fr)", tag, player.FormatName(alsaFmt), khz)
+		} else if isDoP {
+			inputPath = fmt.Sprintf("SDM-Link [%s] · DoP %s (%s)", tag, player.FormatName(alsaFmt), khz)
 		}
 
 		// True Gapless check: if ALSA pipe is already open with identical hardware parameters, keep DAC clock locked!
@@ -484,10 +495,18 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			pipe.alsaFmt == alsaFmt &&
 			pipe.channels == int(curHdr.Channels) &&
 			pipe.sampleRate == curHdr.SampleRate &&
-			pipe.isDSD == isDSD {
+			pipe.isDSD == isDSD &&
+			pipe.isDoP == isDoP {
 			gaplessReused = true
+			pipe.streamName = curHdr.StreamName
 		} else {
-			pipe.closeEOFAndWait(ctx, 1200*time.Millisecond, func() bool { return !s.isCurrentConn(conn) })
+			isSameTrackSwitch := pipe.streamName != "" && curHdr.StreamName != "" && pipe.streamName == curHdr.StreamName
+			if isSameTrackSwitch {
+				// Live DSP rate/mode switch on the currently playing track: discard stale audio in the 4 MiB ring immediately!
+				pipe.closeAbort()
+			} else {
+				pipe.closeEOFAndWait(ctx, 450*time.Millisecond, func() bool { return !s.isCurrentConn(conn) })
+			}
 			var rp *sdmRingPipe
 			isReusable := false
 			if s.reusablePipe != nil && s.reusablePipe.TryClaimReusable() {
@@ -500,12 +519,18 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			if isReusable {
 				reader = &reusablePipeReader{rp: rp}
 			}
-			if err := s.backend.StartSDMLinkStream(title, inputPath, reader, alsaFmt, int(curHdr.Channels), int(curHdr.SampleRate), isDSD); err != nil {
+			var startErr error
+			if dopStarter, ok := s.backend.(DoPStreamStarter); ok {
+				startErr = dopStarter.StartSDMLinkStreamWithDoP(title, inputPath, reader, alsaFmt, int(curHdr.Channels), int(curHdr.SampleRate), isDSD, isDoP)
+			} else {
+				startErr = s.backend.StartSDMLinkStream(title, inputPath, reader, alsaFmt, int(curHdr.Channels), int(curHdr.SampleRate), isDSD)
+			}
+			if startErr != nil {
 				rp.CloseAbort()
 				if isReusable {
 					rp.ReleaseReusable()
 				}
-				s.logger.Error("SDM-Link start ALSA failed", "err", err)
+				s.logger.Error("SDM-Link start ALSA failed", "err", startErr)
 				_ = WriteAck(conn, AckPacket{StatusFlags: AckRejected})
 				return
 			}
@@ -515,6 +540,8 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 				channels:   int(curHdr.Channels),
 				sampleRate: curHdr.SampleRate,
 				isDSD:      isDSD,
+				isDoP:      isDoP,
+				streamName: curHdr.StreamName,
 			}
 		}
 
@@ -526,7 +553,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			s.info.StreamName = curHdr.StreamName
 			s.info.Format = player.FormatName(alsaFmt)
 			s.info.SampleRate = int(curHdr.SampleRate)
-			s.info.IsDSD = isDSD
+			s.info.IsDSD = isDSD || isDoP
 			s.info.Segments++
 		}
 		s.mu.Unlock()
@@ -536,9 +563,9 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			hasNext bool
 		)
 		if wantUDPIso {
-			nextHdr, hasNext = s.serveUDPIsoSegment(ctx, conn, br, pipe.rp, curHdr, alsaFmt, isDSD, checkCRC, gaplessReused, uint16(udpPort), title)
+			nextHdr, hasNext = s.serveUDPIsoSegment(ctx, conn, br, pipe.rp, curHdr, alsaFmt, isDSD, isDoP, checkCRC, gaplessReused, uint16(udpPort), title)
 		} else {
-			nextHdr, hasNext = s.serveTCPSegment(ctx, conn, br, pipe.rp, curHdr, alsaFmt, isDSD, checkCRC, gaplessReused, title)
+			nextHdr, hasNext = s.serveTCPSegment(ctx, conn, br, pipe.rp, curHdr, alsaFmt, isDSD, isDoP, checkCRC, gaplessReused, title)
 		}
 
 		// Accumulate finished UDP segment counters into persistent SessionInfo before moving to next segment.
@@ -568,7 +595,7 @@ func (s *Server) serveTCPSegment(
 	pw *sdmRingPipe,
 	hdr SessionHeader,
 	alsaFmt uint32,
-	isDSD, checkCRC, gaplessReused bool,
+	isDSD, isDoP, checkCRC, gaplessReused bool,
 	title string,
 ) (SessionHeader, bool) {
 	ackFlags := AckOK
@@ -595,7 +622,7 @@ func (s *Server) serveTCPSegment(
 		holdMs = DefaultClockHoldMs
 	}
 	frameBytes := player.BytesPerSample(alsaFmt) * int(hdr.Channels)
-	silenceChunk := makeSilenceChunk(frameBytes, int(hdr.SampleRate), isDSD)
+	silenceChunk := makeSilenceChunk(frameBytes, int(hdr.Channels), int(hdr.SampleRate), isDSD, isDoP)
 
 	buf := s.tcpPayloadArena[:]
 	var (
@@ -719,14 +746,14 @@ func (s *Server) serveUDPIsoSegment(
 	pw *sdmRingPipe,
 	hdr SessionHeader,
 	alsaFmt uint32,
-	isDSD, checkCRC, gaplessReused bool,
+	isDSD, isDoP, checkCRC, gaplessReused bool,
 	udpPort uint16,
 	title string,
 ) (SessionHeader, bool) {
 	sessID := s.allocSessionID()
 	frameBytes := player.BytesPerSample(alsaFmt) * int(hdr.Channels)
 	ring := s.reusableRing
-	ring.ResetForStream(isDSD, OptimalUDPPayloadBytes(frameBytes), int(hdr.SampleRate), frameBytes)
+	ring.ResetForStreamMode(isDSD, isDoP, int(hdr.Channels), OptimalUDPPayloadBytes(frameBytes), int(hdr.SampleRate), frameBytes)
 
 	us := &activeUDPSession{
 		id:       sessID,
@@ -787,7 +814,7 @@ func (s *Server) serveUDPIsoSegment(
 	verifyCh := make(chan udpVerifyReq, 1)
 
 	holdDurMs := hdr.EffectiveClockHoldMs()
-	silenceChunk := makeSilenceChunk(frameBytes, int(hdr.SampleRate), isDSD)
+	silenceChunk := makeSilenceChunk(frameBytes, int(hdr.Channels), int(hdr.SampleRate), isDSD, isDoP)
 
 	unblockPipeOnCtrlDrop := func() {
 		if ctx.Err() != nil || !s.isCurrentConn(conn) {
@@ -865,8 +892,19 @@ func (s *Server) serveUDPIsoSegment(
 				hasReconfig = true
 				reconfigMu.Unlock()
 
+				sameTrackParamChange := hdr.StreamName != "" && nextHdr.StreamName == hdr.StreamName &&
+					(nextHdr.SampleRate != hdr.SampleRate ||
+						nextHdr.Format != hdr.Format ||
+						nextHdr.Channels != hdr.Channels ||
+						(nextHdr.Flags&(FlagDSD|FlagDoP)) != (hdr.Flags&(FlagDSD|FlagDoP)))
+
 				holding.Store(false)
 				s.setClockHoldState(conn, false)
+				if sameTrackParamChange {
+					pw.CloseAbort()
+					cancel()
+					return
+				}
 				waitForUDPTail(ring, ph.Seq, 60*time.Millisecond)
 				ring.Push(ph.Seq, UDPFlagEOS, nil)
 				return
@@ -980,7 +1018,10 @@ func (s *Server) serveUDPIsoSegment(
 			}
 			if n > 0 {
 				if _, err := pw.Write(batchBuf[:n]); err != nil {
-					return SessionHeader{}, false
+					reconfigMu.Lock()
+					nh, ok := reconfigHdr, hasReconfig
+					reconfigMu.Unlock()
+					return nh, ok
 				}
 				segCRC = crc32.Update(segCRC, crc32.IEEETable, batchBuf[:n])
 				segBytes += uint64(n)
@@ -1069,9 +1110,10 @@ func waitForUDPTail(ring *udpReorderRing, targetEOSSeq uint32, maxWait time.Dura
 	}
 }
 
-// makeSilenceChunk builds ~25ms of frame-aligned clickless silence (0x69 for Native DSD, 0x00 for PCM)
-// so 10-15ms Clock-Hold ticks easily outpace DSD512/DSD1024 consumption without underruns during SDMH pause.
-func makeSilenceChunk(frameBytes, sampleRate int, isDSD bool) []byte {
+// makeSilenceChunk builds ~25ms of even-frame-aligned clickless silence (0x69 for Native DSD,
+// alternating 0x05696900 / 0xFA696900 for DoP, 0x00 for PCM) so 10-15ms Clock-Hold ticks easily
+// outpace DSD512/DSD1024 consumption without underruns or DoP marker phase inversions during SDMH pause.
+func makeSilenceChunk(frameBytes, channels, sampleRate int, isDSD, isDoP bool) []byte {
 	if frameBytes <= 0 {
 		frameBytes = 8
 	}
@@ -1082,10 +1124,28 @@ func makeSilenceChunk(frameBytes, sampleRate int, isDSD bool) []byte {
 	if frames > 32768 {
 		frames = 32768
 	}
+	if frames%2 != 0 {
+		frames++
+	}
 	buf := make([]byte, frames*frameBytes)
 	if isDSD {
 		for i := range buf {
 			buf[i] = 0x69
+		}
+	} else if isDoP && channels > 0 && frameBytes == channels*4 {
+		off := 0
+		for f := 0; f < frames; f++ {
+			marker := byte(0x05)
+			if f&1 == 1 {
+				marker = 0xFA
+			}
+			for ch := 0; ch < channels; ch++ {
+				buf[off+0] = 0x00
+				buf[off+1] = 0x69
+				buf[off+2] = 0x69
+				buf[off+3] = marker
+				off += 4
+			}
 		}
 	}
 	return buf

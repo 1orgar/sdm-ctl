@@ -806,6 +806,17 @@ func (s *Service) SDMLinkAllowed() error {
 
 // StartSDMLinkStream streams raw pre-formatted PCM or Native DSD directly into ALSA with zero decode.
 func (s *Service) StartSDMLinkStream(title, inputPath string, r io.Reader, alsaFmt uint32, channels, alsaRate int, isDSD bool) error {
+	return s.StartSDMLinkStreamWithDoP(title, inputPath, r, alsaFmt, channels, alsaRate, isDSD, false)
+}
+
+// StartSDMLinkStreamWithDoP streams raw pre-formatted PCM, DoP (S32_LE), or Native DSD directly into ALSA.
+func (s *Service) StartSDMLinkStreamWithDoP(
+	title, inputPath string,
+	r io.Reader,
+	alsaFmt uint32,
+	channels, alsaRate int,
+	isDSD, isDoP bool,
+) error {
 	if err := s.SDMLinkAllowed(); err != nil {
 		return err
 	}
@@ -815,7 +826,7 @@ func (s *Service) StartSDMLinkStream(title, inputPath string, r io.Reader, alsaF
 	if err != nil {
 		return err
 	}
-	return s.player.PlayRawFrameStream(opts, SourceSDMLink, title, inputPath, r, alsaFmt, channels, alsaRate, isDSD, nil)
+	return s.player.PlayRawFrameStreamWithDoP(opts, SourceSDMLink, title, inputPath, r, alsaFmt, channels, alsaRate, isDSD, isDoP, nil)
 }
 
 // StopSDMLinkStream stops ALSA playback if currently owned by SDM-Link while preserving warm DAC Clock-Hold.

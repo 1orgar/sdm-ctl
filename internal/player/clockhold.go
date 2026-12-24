@@ -63,22 +63,29 @@ func (p *Player) writeAltsetGuardSilence(sink AudioSink, outMode string, channel
 	if frameBytes <= 0 {
 		return
 	}
-	frames := (alsaRate * durMs) / 1000
-	if frames < 64 {
-		frames = 64
+	totalFrames := (alsaRate * durMs) / 1000
+	if totalFrames < 64 {
+		totalFrames = 64
 	}
-	if maxF := len(p.holdArena) / frameBytes; frames > maxF {
-		frames = maxF
+	if totalFrames%2 != 0 {
+		totalFrames--
 	}
-	if frames%2 != 0 {
-		frames--
-	}
-	if frames < 2 {
+	maxChunk := (len(p.holdArena) / frameBytes) &^ 1
+	if maxChunk < 2 {
 		return
 	}
-	buf := p.holdArena[:frames*frameBytes]
-	fillClicklessSilence(buf, outMode, channels, frames, frameBytes)
-	_ = sink.WriteFrames(buf, frames)
+	for rem := totalFrames; rem >= 2; {
+		n := rem
+		if n > maxChunk {
+			n = maxChunk
+		}
+		buf := p.holdArena[:n*frameBytes]
+		fillClicklessSilence(buf, outMode, channels, n, frameBytes)
+		if err := sink.WriteFrames(buf, n); err != nil {
+			return
+		}
+		rem -= n
+	}
 }
 
 // SetPlaybackStateHook registers an instant serialized callback invoked whenever ALSA hardware
@@ -276,49 +283,120 @@ func (p *Player) warmClockHoldStatus() (active bool, remMs int, fmtName string, 
 }
 
 func is48kClockFamily(alsaRate int) bool {
-	return alsaRate > 0 && alsaRate%48000 == 0
+	return alsaRate > 0 && alsaRate%48000 == 0 && alsaRate%44100 != 0
 }
 
-// needsBaseRatePCMPrimer reports whether the UAC2 XMOS/AKM clock multiplexer & I2S bit-framing
-// divider must be primed via Altset 1 base-rate PCM (44.1 kHz or 48.0 kHz) before opening target rate:
-//  1. Transitioning from DSD ("native" or "dop") into high-rate PCM (>= 352.8 kHz, e.g. 705.6 / 768 kHz NOS).
-//  2. Crossing MCLK crystal oscillator families (45.1584 MHz <-> 49.1520 MHz) when either side uses
-//     Native DSD (Altset 3), DoP, or >= 352.8 kHz high-speed PCM.
-func needsBaseRatePCMPrimer(prevMode string, prevRate int, outMode string, alsaRate int) bool {
-	if (prevMode == "native" || prevMode == "dop") && outMode == "pcm" && alsaRate >= 352800 {
-		return true
-	}
-	if prevRate > 0 && is48kClockFamily(prevRate) != is48kClockFamily(alsaRate) {
-		if outMode == "native" || outMode == "dop" ||
-			prevMode == "native" || prevMode == "dop" ||
-			alsaRate >= 352800 || prevRate >= 352800 {
+func dacSupportsFormatName(dacFormats []string, want string) bool {
+	for _, f := range dacFormats {
+		if f == want {
 			return true
 		}
 	}
 	return false
 }
 
-// runBaseRatePCMPrimer briefly opens UAC2 Altset 1 in S32_LE at the target crystal family's base rate
-// (44,100 Hz or 48,000 Hz), clocking 36 ms of zero-DC PCM silence so XMOS XU208/XU316 switches its
-// hardware MCLK crystal mux and resets AKM/ESS I2S bit-slot framing cleanly before 705.6/768 kHz PCM or DSD.
-func (p *Player) runBaseRatePCMPrimer(opts PlayOptions, channels, targetALSARate int) {
+// needsBaseRatePCMPrimer reports whether the UAC2 XMOS/AKM/ESS clock mux & 64fs I2S bit-framing
+// divider must be primed before opening target rate:
+//  1. Cold start (prevRate == 0) into high-rate PCM (>= 352.8 kHz) or into DSD ("native" / "dop"),
+//     guaranteeing MCLK crystal selection and clean I2S/DEM framing right after boot or hot-plug.
+//  2. Transitioning from DSD ("native" or "dop") into high-rate PCM (>= 176.4 kHz).
+//  3. Any rate change (prevRate != alsaRate, including same-grid 176.4 -> 352.8 -> 705.6 kHz and
+//     96 -> 384 -> 768 kHz) entering >= 352.8 kHz high-speed NOS PCM.
+//  4. Crossing MCLK crystal oscillator families (45.1584 MHz <-> 49.1520 MHz) when either side uses
+//     Native DSD (Altset 3), DoP, or >= 176.4 kHz high-speed PCM.
+func needsBaseRatePCMPrimer(prevMode string, prevRate int, outMode string, alsaRate int) bool {
+	if alsaRate <= 0 {
+		return false
+	}
+	if prevRate <= 0 {
+		return outMode == "native" || outMode == "dop" || (outMode == "pcm" && alsaRate >= 352800)
+	}
+	if (prevMode == "native" || prevMode == "dop") && outMode == "pcm" && alsaRate >= 176400 {
+		return true
+	}
+	if outMode == "pcm" && alsaRate >= 352800 && prevRate != alsaRate {
+		return true
+	}
+	if is48kClockFamily(prevRate) != is48kClockFamily(alsaRate) {
+		if outMode == "native" || outMode == "dop" ||
+			prevMode == "native" || prevMode == "dop" ||
+			alsaRate >= 176400 || prevRate >= 176400 {
+			return true
+		}
+	}
+	return false
+}
+
+// runUAC2ClockAndFramingPrimer primes the USB Audio Class 2.0 interface before opening the target stream:
+//   - Mode A (Target-Rate Altset 2 S24_3LE Primer): when entering high-rate PCM (>= 352.8 kHz) in FmtS32LE
+//     (Altset 1), neither side is Native DSD (Altset 3), and the DAC advertises S24_3LE (Altset 2 — e.g.
+//     Topping E30 II Lite, SMSL, Gustard), opens FmtS24_3LE directly at targetALSARate (no 44.1/48 kHz
+//     display jump!), clocks 42 ms of zero-DC PCM with ImmediateStart, closes Altset 2, and waits 75 ms
+//     so the subsequent FmtS32LE open forces USB SET_INTERFACE(1, 1) on an already-locked target MCLK.
+//   - Mode B (Base-Rate 44.1 / 48.0 kHz Altset 1 MCLK-Mux Primer): used whenever Native DSD (Altset 3)
+//     is involved (XMOS XU208 switches GPIO MCLK_SEL only via base-rate Altset 1) or as automatic fallback
+//     on single-Altset 32-bit-only DDCs (e.g. Singxer SU-2).
+func (p *Player) runUAC2ClockAndFramingPrimer(
+	opts PlayOptions,
+	primaryTargetFmt uint32,
+	prevMode, outMode string,
+	channels, targetALSARate int,
+) {
+	postDrainWait := 65 * time.Millisecond
+	if targetALSARate >= 352800 || outMode == "native" || outMode == "dop" {
+		postDrainWait = 75 * time.Millisecond
+	}
+
+	canTryTargetRateAltset2 := outMode == "pcm" &&
+		prevMode != "native" &&
+		targetALSARate >= 352800 &&
+		primaryTargetFmt == FmtS32LE &&
+		dacSupportsFormatName(opts.DACFormats, "S24_3LE")
+
+	if canTryTargetRateAltset2 {
+		primerSink, err := p.openSinkFn(SinkConfig{
+			CardIndex:      opts.CardIndex,
+			Format:         FmtS24_3LE,
+			Channels:       channels,
+			Rate:           targetALSARate,
+			BufferPreset:   opts.BufferPreset,
+			IOMode:         IOModeRW,
+			ImmediateStart: true,
+		})
+		if err == nil {
+			p.writeAltsetGuardSilence(primerSink, "pcm", channels, targetALSARate, 42)
+			_ = primerSink.Drain()
+			_ = primerSink.Close()
+			if p.logger != nil {
+				p.logger.Info("executed UAC2 Altset 2 target-rate framing primer",
+					"primer_rate", targetALSARate,
+					"primer_fmt", "S24_3LE",
+					"target_fmt", FormatName(primaryTargetFmt),
+				)
+			}
+			time.Sleep(postDrainWait)
+			return
+		}
+	}
+
 	primerRate := 44100
 	if is48kClockFamily(targetALSARate) {
 		primerRate = 48000
 	}
 	for _, primerFmt := range []uint32{FmtS32LE, FmtS24_3LE, FmtS16LE} {
 		primerSink, err := p.openSinkFn(SinkConfig{
-			CardIndex:    opts.CardIndex,
-			Format:       primerFmt,
-			Channels:     channels,
-			Rate:         primerRate,
-			BufferPreset: opts.BufferPreset,
-			IOMode:       IOModeRW,
+			CardIndex:      opts.CardIndex,
+			Format:         primerFmt,
+			Channels:       channels,
+			Rate:           primerRate,
+			BufferPreset:   opts.BufferPreset,
+			IOMode:         IOModeRW,
+			ImmediateStart: true,
 		})
 		if err != nil {
 			continue
 		}
-		p.writeAltsetGuardSilence(primerSink, "pcm", channels, primerRate, 36)
+		p.writeAltsetGuardSilence(primerSink, "pcm", channels, primerRate, 42)
 		_ = primerSink.Drain()
 		_ = primerSink.Close()
 		if p.logger != nil {
@@ -328,7 +406,7 @@ func (p *Player) runBaseRatePCMPrimer(opts PlayOptions, channels, targetALSARate
 				"target_rate", targetALSARate,
 			)
 		}
-		time.Sleep(65 * time.Millisecond)
+		time.Sleep(postDrainWait)
 		return
 	}
 }
@@ -416,6 +494,8 @@ func (p *Player) acquireOrOpenSink(
 		settle := 55 * time.Millisecond
 		if usePrimer {
 			settle = 85 * time.Millisecond
+		} else if alsaRate >= 352800 || prevRate >= 352800 {
+			settle = 75 * time.Millisecond
 		} else if prevMode == "pcm" && outMode == "pcm" {
 			settle = 30 * time.Millisecond
 		}
@@ -425,8 +505,12 @@ func (p *Player) acquireOrOpenSink(
 	}
 
 	if usePrimer {
+		var primaryFmt uint32
+		if len(candidates) > 0 {
+			primaryFmt = candidates[0]
+		}
 		p.setStreamHardwareActive(true, opts.CardIndex)
-		p.runBaseRatePCMPrimer(opts, channels, alsaRate)
+		p.runUAC2ClockAndFramingPrimer(opts, primaryFmt, prevMode, outMode, channels, alsaRate)
 	}
 
 	var (
